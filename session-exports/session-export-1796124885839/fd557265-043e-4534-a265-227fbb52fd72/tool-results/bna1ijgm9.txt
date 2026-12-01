@@ -1,0 +1,1499 @@
+# actiontrack — Requirements
+
+Status: Draft for review · Notation: EARS ("WHEN/IF/WHILE … THE SYSTEM SHALL …") · Owner: team
+Open questions: **None** (see §13)
+
+## 1. Purpose
+Meeting notes pile up as markdown files; action items get lost and follow-ups are written late or
+not at all. `actiontrack` ingests notes, tracks action items, and prepares per-owner follow-up
+emails as Gmail drafts for human review. It never sends email.
+
+## 2. Scope
+In scope: commands `ingest`, `list`, `done`, `assign`, `followup`; SQLite storage; Gmail draft
+creation through the Gmail MCP connector via a Claude Code command.
+Out of scope: sending email, editing note files, recursive folder scans, natural-language date
+libraries, multi-user/concurrent access, a GUI, calendar integration.
+
+## 3. Glossary
+- **Note**: a `.md` file directly inside the ingested folder.
+- **Meeting date**: date from the note header; the anchor for relative due dates.
+- **Attendees**: full names listed in the note header.
+- **Roster**: every attendee full name from every successfully parsed note in the DB plus the current batch.
+- **Action item / item**: a tracked task with owner, task text, due date, status, sources.
+- **Mention**: one occurrence of an item in one note line.
+- **Owner status**: `resolved` (a single person), `ambiguous` (several candidates), `unassigned` (no owner).
+- **Status**: stored `open` or `done`. **Overdue** is derived: open AND due date < today.
+- **Today**: system date, or `--today YYYY-MM-DD` / `ACTIONTRACK_TODAY`.
+
+## 4. Note format and parsing (REQ-1)
+- REQ-1.1 THE SYSTEM SHALL accept a header made of `# Meeting: <title>`, `Date: <date>` and
+  `Attendees: <comma-separated full names>` lines.
+- REQ-1.2 THE SYSTEM SHALL also accept YAML frontmatter with `title`, `date` and `attendees` (list).
+- REQ-1.3 THE SYSTEM SHALL accept LF and CRLF line endings and UTF-8 with or without BOM.
+- REQ-1.4 THE SYSTEM SHALL parse meeting dates in the forms `2026-09-01`, `9 September 2026` and
+  `Monday, 14 September 2026` (weekday optional, month full or 3-letter, case-insensitive).
+- REQ-1.5 THE SYSTEM SHALL treat as an action item every line, in any section and at any
+  indentation, matching a list marker `-`, `*` or `+` followed by `[ ]`, `[x]` or `[X]`.
+  A nested checkbox is an independent item.
+- REQ-1.6 `[x]`/`[X]` SHALL mean the mention is done; `[ ]` means open.
+- REQ-1.7 THE SYSTEM SHALL ignore checkbox lines inside blockquotes (`>`), fenced code blocks
+  (``` or ~~~) and HTML comments (`<!-- -->`, including multi-line).
+- REQ-1.8 Markdown table rows and lines starting with `ACTION:` SHALL NOT be items; IF one looks
+  like a task, THE SYSTEM SHALL emit a warning naming file and line.
+- REQ-1.9 THE SYSTEM SHALL split item text as `<owner-phrase> to <task> [<due-phrase>]`, splitting
+  at the first ` to `. A line of the form `@handle: <task>` has owner `@handle`.
+- REQ-1.10 IF an item has no owner phrase (no ` to ` and no `@handle:`), THE SYSTEM SHALL store it
+  as unassigned with the full text as task.
+
+## 5. Malformed notes (REQ-2)
+- REQ-2.1 THE SYSTEM SHALL skip, without crashing, any note that is empty, cannot be decoded as
+  UTF-8 or contains NUL/binary content, has no header (neither REQ-1.1 nor REQ-1.2), or has a
+  missing or unparseable meeting date.
+- REQ-2.2 FOR each skipped note THE SYSTEM SHALL report the file name and reason in the ingest summary.
+- REQ-2.3 IF a note has a valid date but no attendees, THE SYSTEM SHALL ingest it and emit a warning.
+- REQ-2.4 THE SYSTEM SHALL ignore non-`.md` files and subfolders, and report their count.
+- REQ-2.5 IF an unexpected error occurs while parsing one note, THE SYSTEM SHALL treat that note as
+  skipped (reason = error message) and continue with the others.
+
+## 6. Owner resolution (REQ-3)
+- REQ-3.1 THE SYSTEM SHALL build the roster (two passes: all notes in the batch are read before any
+  owner is resolved).
+- REQ-3.2 THE SYSTEM SHALL resolve an owner phrase in this order:
+  1. First name + initial (`Priya N.`) → the attendee, else roster person, with that first name and surname initial.
+  2. `@handle` → attendee, else roster person, whose first name equals the handle (case-insensitive).
+  3. Full name → that person.
+  4. First name → the single attendee with that first name.
+  5. First name, no attendee match → the single roster person with that first name.
+  6. Several candidates at step 4 (or at step 5 when no attendee matched) → `ambiguous`, keeping the raw
+     name and candidate list, with a warning.
+  7. No candidates → owner kept as written, `resolved`, with warning "owner not in roster".
+- REQ-3.3 Owner phrases `Everyone`, `Team`, `Someone`, `TBD` (case-insensitive) SHALL be `unassigned`.
+- REQ-3.4 An owner phrase `A & B` (or `A and B`) SHALL produce one item per owner, each resolved separately.
+- REQ-3.5 An owner phrase `A (with B)` SHALL resolve to A only; `(with B)` SHALL be kept at the start of the task text.
+- REQ-3.6 Owners SHALL be stored and displayed by full name; different full names with the same
+  first name are different people.
+
+## 7. Due dates (REQ-4)
+- REQ-4.1 THE SYSTEM SHALL look for a due phrase starting at the LAST occurrence of a marker word
+  `by`, `on`, `due`, `before` or `from` whose remainder (ignoring a leading `—`/`-`/`,`) parses as a
+  date under REQ-4.2–4.4. That phrase is removed from the task text.
+- REQ-4.2 Relative forms, anchored on the meeting date M:
+  - weekday (`Friday`, `Fri`, `Wed`, …) and `next <weekday>` → first such weekday strictly after M;
+  - `tomorrow` → M+1; `EOD` → M; `EOD tomorrow` → M+1;
+  - `end of next week` → Friday of the calendar week (Mon–Sun) after M's week;
+  - `end of month` → last day of M's month; `end of <Month>` → last day of that month;
+  - `mid-<Month>` → the 15th of that month.
+- REQ-4.3 Absolute forms: `2026-10-09`; `10 Sep`, `15 October`, `Oct 3rd`, `Wed 16 Sep`,
+  `Saturday 10 Oct` (weekday prefix optional, ordinal suffix optional).
+- REQ-4.4 WHEN the year is omitted, THE SYSTEM SHALL use the first occurrence on or after M.
+- REQ-4.5 IF no marker phrase parses, THE SYSTEM SHALL store due date = none and leave the text in
+  the task. IF the last `by`/`due`/`before` phrase does not parse (e.g. `before cutover`,
+  `before the next review`), THE SYSTEM SHALL also store it as `due_raw` and emit a warning.
+- REQ-4.6 Text such as `for November` without a marker SHALL remain task text with no due date.
+- REQ-4.7 Acceptance examples:
+
+  | Meeting date | Phrase | Due |
+  |---|---|---|
+  | 2026-09-01 (Tue) | by Friday | 2026-09-04 |
+  | 2026-09-03 (Thu) | by Monday | 2026-09-07 |
+  | 2026-09-03 (Thu) | by end of next week | 2026-09-11 |
+  | 2026-09-14 (Mon) | by Wed 16 Sep | 2026-09-16 |
+  | 2026-09-18 (Fri) | by Mon | 2026-09-21 |
+  | 2026-09-21 (Mon) | by EOD tomorrow | 2026-09-22 |
+  | 2026-09-30 (Wed) | by Oct 3rd | 2026-10-03 |
+  | 2026-09-30 (Wed) | by mid-October | 2026-10-15 |
+  | 2026-09-30 (Wed) | results due 15 October | 2026-10-15 |
+  | 2026-10-02 (Fri) | by 10% — proposal by 2026-10-09 | 2026-10-09 (task keeps "by 10% — proposal") |
+  | 2026-10-05 (Mon) | by next Tuesday | 2026-10-06 |
+  | 2026-10-08 (Thu) | by EOD | 2026-10-08 |
+  | 2026-09-29 (Tue) | from 9 Oct | 2026-10-09 |
+  | 2026-09-14 (Mon) | by end of month | 2026-09-30 |
+
+## 8. Storage, deduplication and status (REQ-5)
+- REQ-5.1 THE SYSTEM SHALL persist items in SQLite at the configured DB path, creating it on first use.
+- REQ-5.2 Each item SHALL have a stable integer id that is never reused.
+- REQ-5.3 Each item SHALL store: owner (full name, or raw name if ambiguous), owner status,
+  candidates, task text, normalized key, due date, due_raw, status, and its mentions
+  (file, line number, meeting title, meeting date, checked state).
+- REQ-5.4 Normalized task = lowercase; due phrase removed; punctuation and dashes removed; words
+  `a`, `an`, `the` removed; whitespace collapsed.
+- REQ-5.5 Two mentions SHALL be the same item WHEN owner (full name; or raw name + candidate set
+  for ambiguous; or "unassigned") AND normalized task are equal. Similar but unequal text
+  (e.g. "share first wireframes" vs "share updated wireframes") SHALL stay separate items.
+- REQ-5.6 WHEN a later mention (by meeting date, then file name) has a due date, THE SYSTEM SHALL
+  set the item's due date to it.
+- REQ-5.7 WHEN any mention is checked, THE SYSTEM SHALL set the item to done.
+- REQ-5.8 Done is sticky: a later unchecked mention or re-ingest SHALL NOT reopen a done item,
+  including items closed with `done`.
+- REQ-5.9 Re-ingesting the same unchanged files SHALL NOT create items or mentions (a mention is
+  identified by file name + line number + line text).
+- REQ-5.10 THE SYSTEM SHALL print an ingest summary: notes parsed, skipped (with reasons), ignored
+  files; items new, updated, duplicate mentions; and all warnings with file:line.
+- REQ-5.11 Exit code 0 IF at least one note was parsed; 1 IF the folder is missing or no note parsed.
+
+## 9. Commands
+### 9.1 `actiontrack ingest <folder>` (REQ-6)
+- REQ-6.1 THE SYSTEM SHALL parse every top-level `*.md` in `<folder>` in file-name order, applying REQ-1 to REQ-5.
+
+### 9.2 `actiontrack list` (REQ-7)
+- REQ-7.1 With no filters THE SYSTEM SHALL show all items sorted by due date ascending, items
+  without a due date last, then by id.
+- REQ-7.2 Table columns: ID, Owner, Task, Due, Status (`open`/`done`/`overdue`), Source (first
+  mention file). Ambiguous owners display as `<raw> (ambiguous)`; unassigned as `(unassigned)`.
+  Overdue rows are highlighted.
+- REQ-7.3 `--json` SHALL output the same rows as a JSON array (including candidates and all mentions).
+- REQ-7.4 `--owner <name>` matches case-insensitively by full name, or by first name if exactly one
+  roster person has it; IF the first name matches several people, THE SYSTEM SHALL exit 1 listing
+  them. `--owner unassigned` selects unassigned items.
+- REQ-7.5 `--status open|done|overdue`: `open` = all open items including overdue;
+  `overdue` = open and due < today; `done` = done items.
+- REQ-7.6 `--due-before YYYY-MM-DD` selects items with a due date strictly before that date; items
+  without a due date are excluded.
+- REQ-7.7 Filters combine with AND. Invalid values (status, date) SHALL exit non-zero with a message.
+
+### 9.3 `actiontrack done <id>` (REQ-8)
+- REQ-8.1 THE SYSTEM SHALL set the item to done and confirm.
+- REQ-8.2 IF the id does not exist, exit 1 with a message. IF already done, print a no-op message, exit 0.
+
+### 9.4 `actiontrack assign <id> <owner>` (REQ-9)
+- REQ-9.1 THE SYSTEM SHALL set the owner, matched as in REQ-7.4 against the roster, with owner
+  status `resolved`. Unknown or ambiguous owner argument → exit 1.
+- REQ-9.2 IF the reassigned item now has the same key as an existing item, THE SYSTEM SHALL merge
+  them: keep the lower id, combine mentions, status done if either was done, due date per REQ-5.6.
+- REQ-9.3 Unknown id → exit 1.
+
+### 9.5 `actiontrack followup <owner>` (REQ-10)
+- REQ-10.1 Owner matching as in REQ-7.4 (`unassigned` not allowed).
+- REQ-10.2 THE SYSTEM SHALL select that owner's open items (overdue and not overdue), excluding
+  ambiguous items, and list separately in the CLI output any ambiguous items where the owner is a
+  candidate ("needs owner confirmation — use `assign`").
+- REQ-10.3 IF no items are selected, THE SYSTEM SHALL write no draft, print a message, exit 0.
+- REQ-10.4 Recipient = the owner's email from `people.yaml`; IF missing (or no people.yaml), `to` is
+  empty and a warning is printed.
+- REQ-10.5 Subject: `Follow-up: your open action items (N overdue)`; when N = 0:
+  `Follow-up: your open action items`.
+- REQ-10.6 Body (plain text): `Hi <first name>,`; an intro line; an **Overdue** section, then an
+  **Open** section (each sorted by due date, no-due last; a section is omitted when empty); each line
+  `- <task> — due <YYYY-MM-DD | no due date> (from "<meeting title>", <meeting date of first mention>)`;
+  closing line asking to reply with updates; sign-off `Thanks,` + `sender.name` from people.yaml
+  (omitted if not configured).
+- REQ-10.7 THE SYSTEM SHALL print the draft preview and write
+  `.actiontrack/drafts/<owner-slug>.json` = `{to, subject, body, item_ids}`, overwriting any
+  previous draft for that owner. `<owner-slug>` = lowercase full name with spaces as hyphens.
+- REQ-10.8 THE CLI SHALL NOT send email or call any network service.
+- REQ-10.9 The Claude Code command `/followup <owner>` SHALL run the CLI, then create a Gmail draft
+  from the JSON via the Gmail MCP `create_draft` tool, and report the draft. It SHALL NEVER send.
+
+### 9.6 Configuration (REQ-11)
+- REQ-11.1 `people.yaml` schema:
+  `sender: {name: str}` and `people: [{name: <full name>, email: <address>}]`.
+- REQ-11.2 Paths and overrides as in CLAUDE.md: `--db`/`ACTIONTRACK_DB`, `--people`,
+  `--today`/`ACTIONTRACK_TODAY`; defaults under `./.actiontrack/`.
+
+## 10. Non-functional (REQ-12)
+- REQ-12.1 Ingesting the 36 sample files SHALL finish in under 2 seconds on a normal laptop.
+- REQ-12.2 Works on Windows, macOS and Linux; console output is UTF-8 safe.
+- REQ-12.3 All behaviour is deterministic given the input files and `--today`.
+- REQ-12.4 Test suite covers every REQ id; the sample notes are the integration fixture.
+
+## 11. Fixture edge-case matrix (`tests/fixtures/notes/`)
+| File | Case | Expected |
+|---|---|---|
+| 2026-09-09-notes-final-v2.md | empty | skipped: empty file |
+| scratch.md | binary/NUL bytes | skipped: not valid text |
+| untitled.md | no header/date | skipped: no header |
+| 2026-10-03-sales-pipeline.md | `Date: sometime last week` | skipped: unparseable date |
+| 2026-09-19-offsite-draft.txt | not .md | ignored |
+| 2026-09-23-standup.md | no attendees | ingested + warning; "Sam" → Sam Okafor (roster); "Rahul" → ambiguous (Mehta/Verma) |
+| 2026-09-09-qa-standup.md | `9 September 2026` date | parsed |
+| 2026-09-14-onboarding-flow-design.md | `Monday, 14 September 2026` | parsed |
+| 2026-09-16-standup.md, 2026-09-30-standup.md | YAML frontmatter | parsed |
+| 2026-10-02-finance-sync.md | CRLF, `[X]`, `*`/`+` bullets, "by 10% — proposal by …" | parsed; see REQ-4.7 |
+| 2026-09-01 / 09-08 / 09-15 quote-portal | "send (the) revised quote to Acme", `Priya N.`, em-dash, later `[x]` | one item, Priya Nair, done |
+| 2026-09-01 / 09-15 / 09-22 quote-portal | "Sam to confirm cloud budget with finance" no due → "by Friday" → `[x]` | one item, due set by later mention, done |
+| 2026-09-15 / 09-22 quote-portal | "Anita to share updated wireframes by Thursday" | one item, due = 2026-09-24 (latest) |
+| 2026-09-01 vs 09-15 | "share first wireframes" vs "share updated wireframes" | two items (REQ-5.5) |
+| 2026-09-17-billing-migration-sync.md | "Priya to sign off…" with both Priyas | ambiguous |
+| 2026-09-29-billing-cutover-planning.md | `Priya S.` / `Priya N.` | Priya Shah / Priya Nair |
+| 2026-09-30-q4-offsite.md | items outside Action items, nested, `*`/`+`, both Priyas & Rahuls, `Everyone`, table row, `ACTION:` line | items parsed; "Priya…"/"Rahul…" ambiguous; Everyone unassigned; table & ACTION → warnings |
+| 2026-10-07-standup.md | "Rahul to review…" with both Rahuls | ambiguous |
+| 2026-09-18-design-review.md | `@anita:`, `Anita & Rahul`, `Lena (with Priya)`, `Everyone`, `TBD`, "before the next review" | Anita Desai; split into Anita Desai + Rahul Mehta; Lena Fischer; unassigned ×2; due_raw warning |
+| 2026-09-10-acme-renewal-prep.md | "Someone to update the CRM notes" | unassigned |
+| 2026-10-01-quote-portal-weekly.md | "Team to decide on the launch date" | unassigned |
+| 2026-09-21-incident-review.md | blockquoted checkbox | ignored; only Action-items "Karan to refund…" counted |
+| 2026-10-09-security-review.md | checkbox in code fence and HTML comment | both ignored |
+| 2026-09-29 / 10-08 billing | "Karan to freeze invoice edits from 9 Oct" | one item, due 2026-10-09 |
+| 2026-10-14-acme-renewal-wrapup.md | "…for November" | no due date |
+All other fixture files are normal notes and must parse without warnings except unparseable `by`/`before` phrases.
+
+## 12. Decision log (user-confirmed, 2026-12-01)
+| # | Decision | REQ |
+|---|---|---|
+| D1 | Python 3.11+, Typer, PyYAML, rich, stdlib sqlite3, own date parser | CLAUDE.md, 12 |
+| D2 | CLI writes draft JSON; Claude Code `/followup` creates Gmail draft via MCP; never send | 10.7–10.9 |
+| D3 | SQLite storage, project-local `.actiontrack/` | 5.1, 11.2 |
+| D4 | Any checkbox anywhere; table/ACTION lines are warnings only | 1.5, 1.8 |
+| D5 | Ambiguous first names flagged with candidates | 3.2 |
+| D6 | Everyone/Team/Someone/TBD unassigned; `&` split; `(with X)` → first owner | 3.3–3.5 |
+| D7 | Dedup = owner + normalized text, no fuzzy matching | 5.4, 5.5 |
+| D8 | Weekdays = next strictly after meeting date; `next X` = `X` | 4.2 |
+| D9 | Bad/missing date → skip; missing attendees → ingest + warning | 2.1, 2.3 |
+| D10 | Done is sticky; latest mention's due date wins; idempotent re-ingest | 5.6–5.9 |
+| D11 | Emails from people.yaml; missing → empty To + warning | 10.4, 11.1 |
+| D12 | Owner arg = full name or unique first name | 7.4 |
+| D13 | Integer ids; `--today` / `ACTIONTRACK_TODAY` | 5.2, 3 |
+| D14 | EARS notation | this doc |
+| D15 | Extra command `assign <id> <owner>` | 9 |
+| D16 | `list` shows all by default, table + `--json` | 7.1–7.3 |
+| D17 | Grouped plain-text email (Overdue, Open) | 10.5, 10.6 |
+| D18 | Due markers by/on/due/before/from; year = first occurrence on/after meeting | 4.1, 4.4 |
+| D19 | Top-level `.md` only; exit 0 if ≥1 parsed else 1 | 2.4, 5.11 |
+
+## 13. Open questions
+None.
+# Module specs — actiontrack
+
+Each module under `src/actiontrack/` has one `specs/<module>/spec.md`. A spec defines the module's
+public interface, its behaviour rules and its test cases, and traces every rule to `requirements.md`.
+Specs refine requirements. They never contradict or extend them. If a spec needs something the
+requirements don't say, change `requirements.md` first (SDD rule, see CLAUDE.md).
+
+## Module map
+
+| Module | File | Responsibility | Depends on |
+|---|---|---|---|
+| [models](models/spec.md) | `models.py` | Shared dataclasses, enums, warning codes | — |
+| [dates](dates/spec.md) | `dates.py` | Meeting-date parsing, due-phrase extraction and resolution | models |
+| [owners](owners/spec.md) | `owners.py` | Owner-phrase splitting and resolution against attendees and the roster | models |
+| [note_parser](note_parser/spec.md) | `note_parser.py` | One file → `ParsedNote` or `SkippedNote`; header, regions, checkbox lines | models, dates |
+| [store](store/spec.md) | `store.py` | SQLite schema, normalization, dedup/upsert, done, assign/merge, queries | models |
+| [ingest](ingest/spec.md) | `ingest.py` | Folder scan, two-pass orchestration, ingest summary | note_parser, owners, dates, store |
+| [query](query/spec.md) | `query.py` | Owner-argument matching, `list` filters, sorting, table/JSON rendering | store, models |
+| [followup](followup/spec.md) | `followup.py` | Item selection, email rendering, draft JSON, `/followup` command | query, store, config |
+| [cli](cli/spec.md) | `cli.py`, `config.py` | Typer app, global options, env vars, people.yaml, exit codes, UTF-8 output | all |
+
+Dependency rule: arrows point one way only (models ← dates/owners ← note_parser ← ingest ← cli).
+Pure modules (`dates`, `owners`, `note_parser` parsing functions, `store.normalize`) do no I/O.
+
+## Requirement traceability
+
+| Requirement | Specs |
+|---|---|
+| REQ-1.1–1.8 note format | note_parser, dates (1.4) |
+| REQ-1.9–1.10 item grammar | owners, dates |
+| REQ-2 malformed notes | note_parser, ingest |
+| REQ-3 owner resolution | owners, ingest (roster) |
+| REQ-4 due dates | dates |
+| REQ-5 storage/dedup/status | store, ingest (5.10–5.11) |
+| REQ-6 ingest | ingest, cli |
+| REQ-7 list | query, cli |
+| REQ-8 done | store, cli |
+| REQ-9 assign | store, query (owner matching), cli |
+| REQ-10 followup | followup, cli |
+| REQ-11 configuration | cli |
+| REQ-12 non-functional | cli (12.2), all (12.3), ingest (12.1), every spec's test section (12.4) |
+
+## Implementation plans
+Each module also has a `specs/<module>/plan.md`. A plan lists the files to create, the internal design,
+test-first steps with ids (e.g. `D3`, `S5`), REQ coverage, done criteria and risks.
+
+### Build order
+```
+1 models (+ scaffold) ──┬── 2 dates ──┐
+                        ├── 3 owners ─┼── 4 note_parser ──┐
+                        └── 5 store ──┴───────────────────┴── 6 ingest ── 7 query ── 8 followup ── 9 cli
+```
+- 2, 3 and 5 can run in parallel once 1 is done. cli step C1 (config) must land before 8 (followup
+  needs `People`).
+- Every step is test-first: write the step's failing tests, make them pass, then run ruff and mypy.
+- Tests carry `@pytest.mark.req("REQ-x.y")`. The cli plan's final step adds a check that every
+  REQ id has at least one test.
+
+| # | Module | Steps | Main REQs |
+|---|---|---|---|
+| 1 | [models](models/plan.md) | M1–M5 | scaffold, shared types |
+| 2 | [dates](dates/plan.md) | D1–D6 | REQ-1.4, REQ-4 |
+| 3 | [owners](owners/plan.md) | O1–O7 | REQ-1.9–1.10, REQ-3 |
+| 4 | [note_parser](note_parser/plan.md) | P1–P7 | REQ-1, REQ-2.1, 2.3 |
+| 5 | [store](store/plan.md) | S1–S8 | REQ-5, 8, 9.2–9.3 |
+| 6 | [ingest](ingest/plan.md) | I1–I8 | REQ-2, 3.1, 5.10–5.11, 6, 12.1 |
+| 7 | [query](query/plan.md) | Q1–Q5 | REQ-7, 9.1, 10.1 |
+| 8 | [followup](followup/plan.md) | F1–F7 | REQ-10 |
+| 9 | [cli](cli/plan.md) | C1–C9 | REQ-6–11, 12.2–12.3 |
+
+## Status
+All specs and plans: **Draft for review**. Implementation starts only after the user approves.
+=================== models/spec.md
+# Spec — models (`src/actiontrack/models.py`)
+
+Status: Draft · Implements: shared types for REQ-1 … REQ-10
+
+## Purpose
+Hold the immutable data types passed between modules. No logic other than trivial derived properties.
+All dataclasses are `@dataclass(frozen=True, slots=True)` unless noted.
+
+## Enums
+```python
+class OwnerStatus(StrEnum):   RESOLVED = "resolved"; AMBIGUOUS = "ambiguous"; UNASSIGNED = "unassigned"
+class ItemStatus(StrEnum):    OPEN = "open"; DONE = "done"            # stored values (REQ-5)
+class DisplayStatus(StrEnum): OPEN = "open"; DONE = "done"; OVERDUE = "overdue"   # derived (REQ-7.2)
+class ClosedBy(StrEnum):      NOTE = "note"; CLI = "cli"
+class WarningCode(StrEnum):
+    MISSING_ATTENDEES    = "missing-attendees"     # REQ-2.3
+    TABLE_ROW_TASK       = "table-row-task"        # REQ-1.8
+    ACTION_LINE          = "action-line"           # REQ-1.8
+    AMBIGUOUS_OWNER      = "ambiguous-owner"       # REQ-3.2 step 6
+    OWNER_NOT_IN_ROSTER  = "owner-not-in-roster"   # REQ-3.2 step 7
+    UNPARSED_DUE         = "unparsed-due"          # REQ-4.5
+    MISSING_EMAIL        = "missing-email"         # REQ-10.4
+```
+
+## Dataclasses
+```python
+class Warning_:           # name avoids shadowing builtins.Warning
+    file: str; line: int | None; code: WarningCode; message: str
+
+class RawItem:            # a checkbox line as found by note_parser
+    line: int             # 1-based line number in the file
+    text: str             # text after the checkbox, stripped
+    line_text: str        # full original line (without line ending), used for mention identity
+    checked: bool
+
+class ParsedNote:
+    file: str             # file name only (not path)
+    title: str            # "" if absent
+    meeting_date: date
+    attendees: tuple[str, ...]   # full names, header order, de-duplicated
+    items: tuple[RawItem, ...]
+    warnings: tuple[Warning_, ...]
+
+class SkippedNote:
+    file: str; reason: str       # reason strings are fixed (see note_parser spec)
+
+class OwnerResult:
+    status: OwnerStatus
+    name: str | None             # full name when RESOLVED, else None
+    raw: str | None              # the phrase as written (ambiguous / not-in-roster), else None
+    candidates: tuple[str, ...]  # sorted full names, non-empty only when AMBIGUOUS
+
+class DueResult:
+    task: str                    # task text with the due phrase removed, trailing " ,—-" trimmed
+    due: date | None
+    due_raw: str | None          # set only for an unparsed by/due/before phrase (REQ-4.5)
+
+class Mention:
+    file: str; line: int; line_text: str
+    meeting_title: str; meeting_date: date; checked: bool
+
+class ParsedItem:                # one owner × one checkbox line, ready for store.upsert
+    owner: OwnerResult
+    task: str
+    due: date | None
+    due_raw: str | None
+    mention: Mention
+
+@dataclass(slots=True)           # mutable: loaded from / written to DB
+class Item:
+    id: int
+    owner: OwnerResult
+    task: str
+    normalized_key: str
+    due: date | None
+    due_raw: str | None
+    status: ItemStatus
+    closed_by: ClosedBy | None
+    mentions: list[Mention]      # ordered by (meeting_date, file, line)
+
+    def display_status(self, today: date) -> DisplayStatus  # DONE if done; OVERDUE if due and due < today; else OPEN
+    def display_owner(self) -> str   # name | f"{raw} (ambiguous)" | "(unassigned)"   (REQ-7.2)
+    @property first_mention -> Mention
+```
+
+## Errors
+```python
+class ActionTrackError(Exception): ...   # base for all domain errors; cli maps to exit 1
+class ConfigError(ActionTrackError): ...
+class StoreError(ActionTrackError): ...
+```
+Module-specific subclasses (FolderNotFound, ItemNotFound, UnknownOwner, AmbiguousOwnerArg) are
+defined in their own modules and all inherit from `ActionTrackError`.
+
+## Rules
+- M-1 `Item.display_status`: `done` → DONE; `due is not None and due < today` → OVERDUE; otherwise OPEN.
+  Items with no due date are never overdue (REQ-7.5, 7.6).
+- M-2 `OwnerResult` invariants (checked in `__post_init__`, raise `ValueError`):
+  RESOLVED ⇒ name set; AMBIGUOUS ⇒ raw set and len(candidates) ≥ 2; UNASSIGNED ⇒ name is None and candidates empty.
+- M-3 Dates are `datetime.date` everywhere; serialized as ISO `YYYY-MM-DD`.
+
+## Tests (`tests/unit/test_models.py`)
+- display_status: done item with past due → done; open past due → overdue; open due == today → open; open no due → open.
+- display_owner for each OwnerStatus.
+- OwnerResult invariant violations raise ValueError.
+=================== models/plan.md
+# Plan — models (+ project scaffold)
+
+Spec: [spec.md](spec.md) · Build order: **1 of 9** · Depends on: nothing · Status: Draft
+
+## Goal
+Set up the project skeleton so that `pytest`, `ruff` and `mypy` run, then implement the shared
+types every other module imports.
+
+## Files
+| File | Action |
+|---|---|
+| `pyproject.toml` | create: name `actiontrack`, Python ≥3.11, deps typer/pyyaml/rich, extras `dev` = pytest/ruff/mypy/types-PyYAML, script `actiontrack = "actiontrack.cli:app"`, ruff + mypy strict + pytest config (`testpaths = ["tests"]`, marker `req`) |
+| `.gitignore` | create: `.actiontrack/`, `people.yaml`, `__pycache__/`, `.venv/`, `*.egg-info/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/` |
+| `people.example.yaml` | create: sender name placeholder plus the 9 fixture people with `@example.com` addresses |
+| `src/actiontrack/__init__.py` | create: `__version__ = "0.1.0"` |
+| `src/actiontrack/models.py` | create |
+| `tests/conftest.py` | create: `FIXTURES = Path(__file__).parent / "fixtures" / "notes"`, `TODAY = date(2026, 10, 15)`, registers the `req` marker |
+| `tests/unit/test_models.py` | create |
+
+## Steps (test-first)
+1. **M1 Scaffold**: pyproject, .gitignore, people.example.yaml, empty package, conftest. Check: `pip install -e .[dev]` succeeds, `pytest` collects 0 tests, ruff and mypy are clean.
+2. **M2 Errors and enums**: `ActionTrackError`, `ConfigError`, `StoreError`, `OwnerStatus`, `ItemStatus`, `DisplayStatus`, `ClosedBy`, `WarningCode`.
+3. **M3 Value types**: `Warning_`, `RawItem`, `ParsedNote`, `SkippedNote`, `DueResult`, `Mention`, `ParsedItem` (frozen, slots).
+4. **M4 OwnerResult** with `__post_init__` invariants (M-2). Write the invariant tests first.
+5. **M5 Item** with `display_status(today)`, `display_owner()`, `first_mention`. Write the tests first (M-1 cases).
+
+## REQ coverage
+M-1 → REQ-7.2, 7.5, 7.6 · M-2 → REQ-3.2 · WarningCode values → REQ-1.8, 2.3, 3.2, 4.5, 10.4.
+
+## Done when
+- All tests in the spec's test section pass, each tagged `@pytest.mark.req("REQ-x.y")`.
+- `ruff check .`, `ruff format --check .` and `mypy src` are clean.
+- No module imports anything outside the standard library except in later modules.
+
+## Risks / notes
+- `Warning_` is named to avoid shadowing the builtin. Keep that name everywhere.
+- Python 3.11 `StrEnum` is required. Pin `requires-python = ">=3.11"`.
+=================== dates/spec.md
+# Spec — dates (`src/actiontrack/dates.py`)
+
+Status: Draft · Implements: REQ-1.4, REQ-4.1–4.7 · Pure module (no I/O, no clock access)
+
+## Public interface
+```python
+def parse_meeting_date(value: str | date) -> date | None
+def parse_date_expr(expr: str, anchor: date) -> date | None
+def extract_due(text: str, anchor: date) -> DueResult        # models.DueResult
+```
+
+## Vocabulary (case-insensitive)
+- Weekdays: `monday|mon`, `tuesday|tue|tues`, `wednesday|wed`, `thursday|thu|thur|thurs`,
+  `friday|fri`, `saturday|sat`, `sunday|sun`.
+- Months: full names, 3-letter abbreviations, and `sept`.
+- Ordinal suffixes `st|nd|rd|th` are allowed after a day number.
+- Markers: `by`, `on`, `due`, `before`, `from` (whole words only).
+
+## D-1 `parse_meeting_date` (REQ-1.4)
+- A `date` (from YAML frontmatter) is returned unchanged.
+- Strings are stripped, then matched in full against:
+  - `YYYY-MM-DD`
+  - `[<weekday>[,]] <day>[ord] <month> <yyyy>`, e.g. `9 September 2026`, `Monday, 14 September 2026`
+- An invalid calendar date (e.g. `2026-02-30`) or anything else → `None`.
+- The weekday, when present, is not cross-checked against the date.
+
+## D-2 `parse_date_expr(expr, anchor=M)` (REQ-4.2–4.4)
+The expression is lower-cased, has trailing `.`/`,` removed, whitespace collapsed and ordinal
+suffixes stripped. It must match one form **in full**. Otherwise → `None`.
+
+| Form | Result |
+|---|---|
+| `YYYY-MM-DD` | that date |
+| `tomorrow` | M + 1 |
+| `eod` | M |
+| `eod tomorrow` | M + 1 |
+| `<weekday>` / `next <weekday>` | first such weekday strictly after M: `M + ((wd − M.wd − 1) mod 7) + 1` |
+| `end of next week` | Friday of the Mon–Sun week after M's week |
+| `end of month` / `end of the month` | last day of M's month |
+| `end of <month>` | last day of the first occurrence of that month on/after M's month |
+| `mid-<month>` / `mid <month>` | the 15th of that month, year per D-3 |
+| `[<weekday>[,]] <day> <month> [<yyyy>]` | e.g. `10 sep`, `15 october`, `wed 16 sep`, `saturday 10 oct` |
+| `<month> <day>[,] [<yyyy>]` | e.g. `oct 3` (from `Oct 3rd`) |
+
+- D-3 Year omitted → `date(M.year, m, d)` if that is ≥ M, else the same day in `M.year + 1` (REQ-4.4).
+- An impossible day (e.g. `31 sep`) → `None`.
+- A weekday prefix on an absolute date is ignored (not validated).
+
+## D-4 `extract_due(text, anchor)` (REQ-4.1, 4.5, 4.6)
+Input `text` is the task part of an item (owner already removed by `owners`).
+1. Find all marker occurrences (whole word, case-insensitive) from the **last** to the first.
+2. For each marker, take the remainder after it, strip leading ` —–-,:` and trailing whitespace/`.`,
+   and call `parse_date_expr`. The first one that parses wins:
+   `task = text[:marker_start]` with trailing ` ,—–-:` trimmed; `due = parsed`; `due_raw = None`.
+3. If none parse: `due = None`, `task = text` (unchanged). If a `by`, `due` or `before` marker
+   exists, `due_raw` = text from the **last** such marker to the end (e.g. `before cutover`), else `None`.
+   The caller (ingest) emits `UNPARSED_DUE` when `due_raw` is set.
+4. Text without any marker (e.g. `for November`) → no due, task unchanged.
+
+## Tests (`tests/unit/test_dates.py`)
+- Every row of the REQ-4.7 table, verbatim, as a parametrized test (task text asserted where given).
+- `parse_meeting_date`: `2026-09-01`, `9 September 2026`, `Monday, 14 September 2026`,
+  `date(2026,9,16)` → parsed. `sometime last week`, `2026-02-30`, `""` → None.
+- Weekday on the same weekday as M: M = Fri 2026-09-18, `Friday` → 2026-09-25.
+- Year rollover: M = 2026-12-20, `5 Jan` → 2027-01-05. `mid-October` with M = 2026-10-20 → 2027-10-15.
+- `end of October` with M = 2026-09-30 → 2026-10-31.
+- `before cutover` → due None, due_raw `before cutover`, task unchanged.
+- `collect beta feedback from Acme` → no due, no due_raw (`from` is not a warning marker).
+- `Sam to cut cloud costs by 10% — proposal by 2026-10-09` task part → due 2026-10-09, task `cut cloud costs by 10% — proposal`.
+- `send revised quote to Acme — by Friday` → task `send revised quote to Acme`.
+- `schedule the quarterly business review for November` → no due, no due_raw.
+=================== dates/plan.md
+# Plan — dates
+
+Spec: [spec.md](spec.md) · Build order: **2 of 9** · Depends on: models · Status: Draft
+
+## Goal
+A deterministic, pure date module that reads meeting dates and pulls due phrases out of task text.
+It uses no clock and no third-party date library.
+
+## Files
+| File | Action |
+|---|---|
+| `src/actiontrack/dates.py` | create |
+| `tests/unit/test_dates.py` | create |
+
+## Internal design
+- Module-level lookup tables: `WEEKDAYS: dict[str, int]`, `MONTHS: dict[str, int]`.
+- A precompiled regex per form in D-2. `parse_date_expr` tries them in table order and returns the first full match.
+- Helper functions:
+  - `_next_weekday(anchor, wd)`
+  - `_first_on_or_after(anchor, month, day)` (D-3)
+  - `_last_day(year, month)`
+  - `_month_on_or_after(anchor, month)`
+- `MARKER_RE = re.compile(r"\b(by|on|due|before|from)\b", re.I)`. `extract_due` iterates `reversed(list(MARKER_RE.finditer(text)))`.
+
+## Steps (test-first)
+1. **D1** Write `test_dates.py` with every REQ-4.7 row and every spec test case, all failing.
+2. **D2** Vocabulary tables and `parse_meeting_date` (D-1). Meeting-date tests pass.
+3. **D3** `parse_date_expr` absolute forms: ISO, `day month [year]`, `month day [year]`, year inference (D-3).
+4. **D4** Relative forms: weekday/next, tomorrow, eod, eod tomorrow, end of next week, end of month, end of `<month>`, mid-`<month>`.
+5. **D5** `extract_due` (D-4): last-marker-wins, task trimming, `due_raw` only for by/due/before.
+6. **D6** Edge tests: same-weekday anchor, year rollover, invalid day (`31 sep`), ordinal stripping, trailing period.
+
+## REQ coverage
+REQ-1.4 (D-1) · REQ-4.1, 4.5, 4.6 (D-4) · REQ-4.2, 4.3 (D-2) · REQ-4.4 (D-3) · REQ-4.7 (the test table).
+
+## Done when
+- All REQ-4.7 rows pass verbatim. The spec test list passes.
+- The module imports only `re`, `calendar`, `datetime` and models.
+- mypy strict and ruff are clean. Branch coverage is ≥ 95% for `dates.py`.
+
+## Risks / notes
+- **`on` false positives**: "audit colour contrast on the dashboard by Mon" is fine because the last marker wins and the remainder must parse in full.
+- **Short words as weekdays**: `sat` and `sun` could be misread. That only matters if the whole remainder is the bare word, which is acceptable.
+- **Ordering**: keep the forms table ordered so `eod tomorrow` is tried before `eod`.
+=================== owners/spec.md
+# Spec — owners (`src/actiontrack/owners.py`)
+
+Status: Draft · Implements: REQ-1.9, REQ-1.10, REQ-3.1–3.6 · Pure module
+
+## Public interface
+```python
+@dataclass(frozen=True)
+class OwnerSplit:
+    phrases: tuple[str, ...]   # empty ⇒ unassigned
+    task: str                  # text after the owner phrase (still contains the due phrase)
+
+def split_owner(text: str) -> OwnerSplit
+def resolve_owner(phrase: str, attendees: Sequence[str], roster: Collection[str]) -> OwnerResult
+def first_name(full_name: str) -> str
+```
+
+## O-1 `split_owner(text)` (REQ-1.9, 1.10, 3.3–3.5)
+Applied in order. The first matching rule wins.
+1. **Handle**: `^@(?P<h>[A-Za-z][\w.-]*):\s*(?P<task>.+)$` → phrases `("@h",)`, task.
+2. **"to" split**: find the first ` to ` (lower-case, space-delimited). No match → `phrases=()`, task = text.
+3. The owner part (before ` to `) must be a valid **owner expression**. Otherwise the whole line is
+   unassigned: `phrases=()`, task = text. Valid owner expressions:
+   - a placeholder `everyone|team|someone|tbd` (case-insensitive) → `phrases=()` (unassigned, REQ-3.3);
+   - `<names> [(with <anything>)]`, where `<names>` is one or more *name tokens groups* joined by `&` or
+     ` and `. A name group is 1–3 tokens, each either a capitalised word (`Priya`, `Okafor`) or a
+     capital initial with a dot (`N.`).
+4. `(with X)` suffix: removed from the owner part and prefixed to the task as `(with X) ` (REQ-3.5).
+5. Names joined by `&` / ` and ` → one phrase each, in order (REQ-3.4).
+
+The design rule in step 3 stops a line like `Send slides to Bob` from treating "Send slides" as an owner.
+REQ-1.10 already covers this: such a line has no owner phrase.
+
+## O-2 `resolve_owner(phrase, attendees, roster)` (REQ-3.2, 3.6)
+All comparisons use casefold. Results use the canonical spelling from attendees or the roster.
+Let `A` = attendees, `R` = roster (full names).
+
+| Step | Phrase shape | Rule |
+|---|---|---|
+| 1 | `First X.` (initial) | candidates = people in A with that first name and a surname starting with X; if none, the same search in R |
+| 2 | `@handle` | candidates = people in A whose first name = handle; if none, the same in R |
+| 3 | 2–3 tokens, full name | exact match in A ∪ R → RESOLVED |
+| 4 | single token | candidates = people in A with that first name |
+| 5 | single token, step 4 empty | candidates = people in R with that first name |
+
+Outcome for steps 1, 2, 4 and 5: exactly 1 candidate → `RESOLVED(name)`; ≥2 → `AMBIGUOUS(raw=phrase,
+candidates=sorted)`; 0 (after the roster fallback) → step 7.
+- Step 7 (not found): `RESOLVED(name=phrase as written, raw=phrase)`. A RESOLVED result with `raw` set
+  means "owner not in roster". The caller emits `OWNER_NOT_IN_ROSTER`.
+- The caller emits `AMBIGUOUS_OWNER` for AMBIGUOUS results.
+- Step 4 takes precedence over the roster. If one Rahul attended, that Rahul is the owner, even though
+  the roster holds two Rahuls.
+
+## O-3 `first_name(full_name)` → first whitespace token.
+
+## Tests (`tests/unit/test_owners.py`), using fixture-derived data
+Roster R = {Priya Nair, Priya Shah, Rahul Mehta, Rahul Verma, Anita Desai, Sam Okafor, Meera Iyer, Karan Joshi, Lena Fischer}.
+- split: `Priya to send the revised quote to Acme by Friday` → (`Priya`,), task `send the revised quote to Acme by Friday`.
+- split: `@anita: audit colour contrast on the dashboard by Mon` → (`@anita`,).
+- split: `Anita & Rahul to agree on the component API by Wednesday` → (`Anita`, `Rahul`).
+- split: `Lena (with Priya) to collect user feedback…` → (`Lena`,), task starts `(with Priya) collect`.
+- split: `Everyone to review…`, `Team to decide…`, `Someone to update…`, `TBD to write…` → ().
+- split: `Book the venue` → (), task unchanged. `Send slides to Bob` → (), task = whole text.
+- resolve: `Priya N.` with A = both Priyas → Priya Nair. `Priya S.` → Priya Shah.
+- resolve: `Priya`, A = {Priya Nair, Priya Shah, …} → AMBIGUOUS [Priya Nair, Priya Shah].
+- resolve: `Priya`, A = {Priya Nair, Meera Iyer} → Priya Nair.
+- resolve: `Rahul`, A = {Rahul Mehta, Anita Desai} → Rahul Mehta (attendee beats roster).
+- resolve: `Sam`, A = () → Sam Okafor (roster). `Rahul`, A = () → AMBIGUOUS [Rahul Mehta, Rahul Verma].
+- resolve: `@anita` → Anita Desai. `Bob` → RESOLVED name `Bob`, raw `Bob` (not in roster).
+=================== owners/plan.md
+# Plan — owners
+
+Spec: [spec.md](spec.md) · Build order: **3 of 9** (can run in parallel with dates) · Depends on: models · Status: Draft
+
+## Goal
+Pure functions that split the owner phrase from item text and resolve it against attendees and the roster.
+
+## Files
+| File | Action |
+|---|---|
+| `src/actiontrack/owners.py` | create |
+| `tests/unit/test_owners.py` | create |
+
+## Internal design
+- Regexes:
+  - `HANDLE_RE` (O-1 rule 1)
+  - `NAME_GROUP = r"(?:[A-Z][a-zA-Z'’-]*|[A-Z]\.)(?:\s+(?:[A-Z][a-zA-Z'’-]*|[A-Z]\.)){0,2}"`
+  - `OWNER_EXPR_RE` = names joined by `\s*&\s*|\s+and\s+`, plus an optional `\s*\((with [^)]+)\)`
+- `PLACEHOLDERS = frozenset({"everyone", "team", "someone", "tbd"})`.
+- `_candidates(pred, people) -> list[str]`, with the attendee-then-roster fallback in one helper.
+- `_canonical(name, people)` returns the stored spelling.
+
+## Steps (test-first)
+1. **O1** Write all spec test cases in `test_owners.py`, using the roster R from the spec.
+2. **O2** `split_owner`: handle rule, first ` to ` split, placeholders → `()`.
+3. **O3** Owner-expression validation. Invalid → the whole line is unassigned (`Send slides to Bob`, `Book the venue`).
+4. **O4** `(with X)` suffix moved into the task. Split on `&` / ` and `.
+5. **O5** `resolve_owner` steps 1–5 + 7 (initial, handle, full name, attendee first name, roster first name, not found).
+6. **O6** Ambiguity outcome (step 6), candidates sorted. RESOLVED-with-raw for not in roster.
+7. **O7** `first_name` helper. Then a property-style test: every attendee full name from the fixture headers resolves to itself.
+
+## REQ coverage
+REQ-1.9, 1.10 (O-1) · REQ-3.2, 3.6 (O-2) · REQ-3.3, 3.4, 3.5 (O-1 rules 3–5) · REQ-3.1 (roster passed in by ingest).
+
+## Done when
+- The spec test list passes, including every fixture-derived case (`Priya N.`, `@anita`, `Anita & Rahul`, `Lena (with Priya)`, `Everyone`/`Team`/`Someone`/`TBD`).
+- No I/O. mypy and ruff are clean. Branch coverage is ≥ 95%.
+
+## Risks / notes
+- **Capitalised task words**: "Acme to confirm…" would read as an owner "Acme" that is not in the roster. This is accepted; it produces a warning and stays visible.
+- **Lower-case names**: "priya to …" is not a valid owner expression, so the item becomes unassigned. The fixtures don't contain this. Revisit only through the requirements.
+=================== note_parser/spec.md
+# Spec — note_parser (`src/actiontrack/note_parser.py`)
+
+Status: Draft · Implements: REQ-1.1–1.8, REQ-2.1, REQ-2.3 · Pure (takes bytes, never reads disk)
+
+## Public interface
+```python
+def parse_note(file_name: str, data: bytes) -> ParsedNote | SkippedNote
+```
+`parse_note` does not resolve owners or due dates. It returns raw checkbox lines (`RawItem`).
+Owner and due resolution need the roster, which ingest builds in pass 2.
+
+## P-1 Decoding and fatal checks (REQ-1.3, 2.1)
+Applied in order. Each failure returns `SkippedNote(file, reason)` with these fixed reason strings:
+
+| Check | Reason |
+|---|---|
+| `data.strip()` is empty | `empty file` |
+| contains a NUL byte (`\x00`) | `binary content` |
+| `data.decode("utf-8-sig")` fails | `not valid UTF-8` |
+| no header (P-2) | `no header` |
+| header has no date value | `missing meeting date` |
+| date value fails `dates.parse_meeting_date` | `unparseable meeting date: '<value>'` |
+| frontmatter is not valid YAML or not a mapping | `invalid frontmatter` |
+
+Lines are split with `str.splitlines()`, so LF and CRLF are both handled. Line numbers are 1-based.
+
+## P-2 Header (REQ-1.1, 1.2)
+- **Frontmatter**: the first line is `---`, ending at the next line that is exactly `---`.
+  Parsed with `yaml.safe_load`. Keys are case-insensitive: `title`, `date`, `attendees` (a list, or a
+  comma-separated string).
+- **Line header**: otherwise, the *preamble* = lines before the first `## ` heading or the first checkbox
+  line. In it:
+  - `# Meeting: <title>` (or else the first `# ` heading) → title;
+  - `Date: <value>` → date (key case-insensitive);
+  - `Attendees: <a, b, c>` → attendees.
+  A header exists only if a `Date:` line is present in the preamble.
+- Attendees: split on `,`, strip, drop empties, de-duplicate keeping order. If there are none, the note
+  is still parsed, with warning `MISSING_ATTENDEES` (line = None) (REQ-2.3).
+- Title defaults to `""`.
+
+## P-3 Region scanner (REQ-1.5, 1.7)
+The body after the header is scanned line by line with this state:
+- **Fence**: a line whose stripped form starts with ```` ``` ```` or `~~~` toggles fence mode. The closing
+  fence must use the same character. Lines inside the fence are ignored.
+- **HTML comment**: from `<!--` to `-->`, possibly multi-line. Lines in or touching a comment span are
+  ignored. A single-line `<!-- … -->` is ignored.
+- **Blockquote**: a line whose stripped form starts with `>` is ignored.
+- **Checkbox**: `^\s*[-*+]\s+\[(?P<m>[ xX])\]\s+(?P<text>\S.*?)\s*$` → `RawItem(line, text,
+  line_text=original line, checked = m in "xX")`. Any section, any indentation (REQ-1.5, 1.6).
+
+## P-4 Non-item warnings (REQ-1.8)
+Neither of these produces an item.
+- **Table rows**: a table starts at a `|` line followed by a separator line (`|---|`). If its header row
+  contains a cell `owner`, `action` or `task` (case-insensitive), every data row produces `TABLE_ROW_TASK`
+  with that line number.
+- **ACTION lines**: `^\s*ACTION:\s*\S` produces `ACTION_LINE`.
+These rules apply only outside ignored regions.
+
+## Tests (`tests/unit/test_note_parser.py`), reading fixture bytes in the test
+- Skips: `2026-09-09-notes-final-v2.md` → `empty file`; `scratch.md` → `binary content`;
+  `untitled.md` → `no header`; `2026-10-03-sales-pipeline.md` → `unparseable meeting date: 'sometime last week'`.
+- Frontmatter: `2026-09-16-standup.md` → date 2026-09-16, attendees [Anita Desai, Lena Fischer, Meera Iyer], 2 items.
+- CRLF + `[X]` + `*`/`+`: `2026-10-02-finance-sync.md` → 4 items, first checked, no `\r` in text.
+- Date forms: `2026-09-09-qa-standup.md`, `2026-09-14-onboarding-flow-design.md` parse.
+- Missing attendees: `2026-09-23-standup.md` → parsed, 2 items, one `MISSING_ATTENDEES` warning.
+- Blockquote: `2026-09-21-incident-review.md` → 4 items. The quoted `Karan to refund … by Friday` line is excluded.
+- Fence + comment: `2026-10-09-security-review.md` → 4 items. `Owner to remediate…` and `buy hardware tokens` are excluded.
+- Offsite: `2026-09-30-q4-offsite.md` → 7 items (including the nested Karan line, `*` and `+`), one
+  `TABLE_ROW_TASK` (Anita row), one `ACTION_LINE` (Karan circulate).
+- Synthetic: an unclosed fence ignores everything after it; a multi-line comment is ignored; a BOM is handled.
+=================== note_parser/plan.md
+# Plan — note_parser
+
+Spec: [spec.md](spec.md) · Build order: **4 of 9** · Depends on: models, dates (`parse_meeting_date`) · Status: Draft
+
+## Goal
+Turn one file's bytes into a `ParsedNote` (header, raw checkbox lines, warnings) or a `SkippedNote`.
+It must never raise for content problems.
+
+## Files
+| File | Action |
+|---|---|
+| `src/actiontrack/note_parser.py` | create |
+| `tests/unit/test_note_parser.py` | create (reads fixture bytes via `conftest.FIXTURES`) |
+
+## Internal design
+- `parse_note` runs: `_decode` → `_split_header` → `_parse_frontmatter` | `_parse_line_header` → `_scan_body`.
+- A content failure raises a private `_Skip(reason)`, which `parse_note` catches and turns into a `SkippedNote`.
+  All other exceptions propagate, and ingest wraps them (REQ-2.5).
+- `_scan_body` is a small state machine (`in_fence: str | None`, `in_comment: bool`, `table_header: list[str] | None`).
+  It yields `RawItem`s and `Warning_`s. Line numbers are absolute (counting header lines).
+- Regexes: `CHECKBOX_RE`, `FENCE_RE`, `ACTION_RE`, `TABLE_SEP_RE`. The header keys `date|attendees|title` are matched case-insensitively.
+
+## Steps (test-first)
+1. **P1** Write fixture tests for the 4 skip reasons. Implement `_decode` and the fatal checks (P-1).
+2. **P2** Line header (P-2): title, `Date:`, attendees, preamble boundary. Tests for `9 September 2026`, `Monday, 14 September 2026`, and missing attendees (warning).
+3. **P3** Frontmatter (P-2): YAML mapping, attendees as list or string, invalid YAML → `invalid frontmatter` (synthetic test).
+4. **P4** Checkbox extraction (P-3): `-`/`*`/`+`, `[ ]`/`[x]`/`[X]`, nested indent, CRLF, BOM.
+5. **P5** Ignored regions: blockquote, fenced code (both ``` and ~~~, unclosed fence), single- and multi-line HTML comments.
+6. **P6** Non-item warnings (P-4): table rows under an owner/action/task header, `ACTION:` lines.
+7. **P7** Fixture sweep test: parse all 35 `.md` fixtures. Exactly 4 are skipped, and the rest parse without exceptions.
+
+## REQ coverage
+REQ-1.1, 1.2 (P2, P3) · REQ-1.3 (P1, P4) · REQ-1.5, 1.6 (P4) · REQ-1.7 (P5) · REQ-1.8 (P6) · REQ-2.1 (P1) · REQ-2.3 (P2).
+
+## Done when
+- The spec test list passes, including the exact item counts for the incident-review (4), security-review (4) and q4-offsite (7) fixtures.
+- The module does no file I/O (it takes bytes). mypy and ruff are clean. Branch coverage is ≥ 90%.
+
+## Risks / notes
+- **Unrecognised header keys**: in YAML frontmatter, `date` may load as a `datetime.date`, and `parse_meeting_date` accepts both. Other frontmatter keys are ignored.
+- **Preamble end**: the preamble ends at the first `## ` heading. A note whose `Date:` appears after the first `##` is treated as having no header, which is acceptable per REQ-2.1.
+=================== store/spec.md
+# Spec — store (`src/actiontrack/store.py`)
+
+Status: Draft · Implements: REQ-5.1–5.9, REQ-8, REQ-9.2–9.3, roster persistence for REQ-3.1
+
+## Public interface
+```python
+def normalize(task: str) -> str                         # pure, REQ-5.4
+def owner_key(owner: OwnerResult) -> str                # pure, REQ-5.5
+
+class UpsertKind(StrEnum): NEW = "new"; MERGED = "merged"; ALREADY_SEEN = "already_seen"
+@dataclass(frozen=True)
+class UpsertOutcome: kind: UpsertKind; item_id: int; changed: bool   # changed = due/status changed on an existing item
+
+class Store:
+    @classmethod
+    def open(cls, path: Path) -> "Store"                # creates parent dirs + schema (REQ-5.1)
+    def close(self) -> None
+    def transaction(self) -> ContextManager[None]       # BEGIN … COMMIT / ROLLBACK
+    def roster(self) -> set[str]
+    def add_to_roster(self, names: Iterable[str], source_file: str) -> None
+    def upsert(self, item: ParsedItem) -> UpsertOutcome
+    def get(self, item_id: int) -> Item                 # raises ItemNotFound
+    def all_items(self) -> list[Item]
+    def mark_done(self, item_id: int) -> bool           # False if already done; raises ItemNotFound
+    def assign(self, item_id: int, owner_name: str) -> int   # returns surviving id; raises ItemNotFound
+
+class ItemNotFound(ActionTrackError): ...               # ActionTrackError defined in models
+```
+
+## S-1 Schema (SQLite, `PRAGMA foreign_keys=ON`, `PRAGMA user_version=1`)
+```sql
+CREATE TABLE items (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,      -- AUTOINCREMENT ⇒ ids never reused (REQ-5.2)
+  owner_key      TEXT NOT NULL,
+  owner_status   TEXT NOT NULL CHECK (owner_status IN ('resolved','ambiguous','unassigned')),
+  owner_name     TEXT,                                   -- full name, or as-written when not in roster
+  owner_raw      TEXT,
+  candidates     TEXT NOT NULL DEFAULT '[]',             -- JSON array
+  task           TEXT NOT NULL,                          -- display text from the first mention
+  normalized_key TEXT NOT NULL,
+  due_date       TEXT,                                   -- ISO or NULL, derived per S-4
+  due_raw        TEXT,
+  status         TEXT NOT NULL CHECK (status IN ('open','done')),
+  closed_by      TEXT CHECK (closed_by IN ('note','cli')),
+  UNIQUE (owner_key, normalized_key)
+);
+CREATE TABLE mentions (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  item_id       INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  file          TEXT NOT NULL, line INTEGER NOT NULL, line_text TEXT NOT NULL,
+  meeting_title TEXT NOT NULL, meeting_date TEXT NOT NULL,
+  checked       INTEGER NOT NULL,
+  due_date      TEXT, due_raw TEXT,
+  UNIQUE (file, line, line_text)                         -- mention identity (REQ-5.9)
+);
+CREATE TABLE people (name TEXT PRIMARY KEY COLLATE NOCASE, first_seen_file TEXT NOT NULL);
+```
+A DB with an unknown `user_version` → `StoreError("unsupported database version")`.
+
+## S-2 `normalize(task)` (REQ-5.4)
+casefold → replace `—`, `–`, `-` with a space → replace every char matching `[^\w\s%&]` with a space →
+split → drop tokens `a`, `an`, `the` → join with a single space.
+`normalize` receives the task with the due phrase already removed by `dates.extract_due`.
+
+## S-3 `owner_key(owner)` (REQ-5.5)
+- RESOLVED → `p:` + casefold(name)
+- AMBIGUOUS → `a:` + casefold(raw) + `|` + `,`.join(sorted casefold(candidates))
+- UNASSIGNED → `u:`
+
+## S-4 `upsert(item)` (REQ-5.5–5.9)
+1. If a mention with the same `(file, line, line_text)` exists → `ALREADY_SEEN`, no changes.
+2. Look up the item by `(owner_key, normalize(task))`.
+3. Not found → insert the item (task = this task, status = `done`/closed_by=`note` if checked, else `open`)
+   and the mention → `NEW`.
+4. Found → insert the mention, then recompute:
+   - **due**: `due_date`/`due_raw` come from the latest mention, ordered by `(meeting_date, file, line)`,
+     that has a `due_date`. If no mention has one, `due_date = NULL` and `due_raw` = the latest non-null
+     mention `due_raw` (REQ-5.6).
+   - **status**: if any mention is checked and the status is `open` → `done`, closed_by=`note` (REQ-5.7).
+     Never changes `done` → `open` (REQ-5.8).
+   - → `MERGED`, `changed` = whether due_date, due_raw or status differs from before.
+5. Because "latest" is computed from stored mention dates and not from processing order, ingesting files
+   out of order gives the same result.
+
+## S-5 `mark_done(id)` (REQ-8)
+Unknown id → `ItemNotFound`. Already done → return False. Otherwise set `done`, closed_by=`cli`, return True.
+
+## S-6 `assign(id, owner_name)` (REQ-9.1–9.3)
+`owner_name` is already validated by the caller (query.match_owner).
+1. Load the item (`ItemNotFound` if missing). Set owner to `RESOLVED(owner_name)`, recompute owner_key.
+2. If another item has the same `(owner_key, normalized_key)` → **merge**: survivor = lower id. Move all
+   mentions to the survivor. Status = done if either was done (closed_by: `cli` if either was cli, else
+   `note`). Recompute due per S-4. Keep the survivor's task text. Delete the other item. Return the survivor id.
+3. Otherwise update in place, return the same id.
+All within one transaction.
+
+## S-7 Loading
+`all_items()` returns items ordered by id with their mentions ordered by `(meeting_date, file, line)`.
+Candidates are decoded from JSON. Dates are parsed to `date`.
+
+## Tests (`tests/unit/test_store.py`, tmp_path DBs)
+- normalize: `send the revised quote to Acme` == `send revised quote to Acme —` → `send revised quote to acme`.
+- normalize: `share first wireframes` ≠ `share updated wireframes`.
+- owner_key for each status. Ambiguous keys are equal regardless of candidate order.
+- upsert: new; same mention twice → ALREADY_SEEN (idempotent, REQ-5.9); dup on another file → MERGED.
+- due: an older mention with due + a newer mention with due → newer wins. Inserting the newer one first
+  gives the same result. A newer mention without due keeps the older due.
+- status: a checked later mention closes the item. An unchecked mention after done stays done.
+  `mark_done` then an unchecked mention → still done, closed_by=cli.
+- ids never reused: create 3, merge 3 into 1 via assign, create new → id 4.
+- assign: ambiguous `Priya` item for "sign off the cutover checklist" assigned to Priya Shah. With an
+  existing Priya Shah item of the same text → merged into the lower id, mentions combined.
+- mark_done / assign / get with unknown id → ItemNotFound.
+- Schema created on first open in a missing directory.
+=================== store/plan.md
+# Plan — store
+
+Spec: [spec.md](spec.md) · Build order: **5 of 9** (can start after models, in parallel with 2–4) · Depends on: models · Status: Draft
+
+## Goal
+SQLite persistence: the schema, normalization, the dedup upsert, sticky done status, assign with merge,
+and loading items back out.
+
+## Files
+| File | Action |
+|---|---|
+| `src/actiontrack/store.py` | create |
+| `tests/unit/test_store.py` | create (uses `tmp_path` DBs) |
+
+## Internal design
+- `sqlite3.connect(path, isolation_level=None)` with explicit `BEGIN`/`COMMIT` in `transaction()`. Run `PRAGMA foreign_keys=ON` on open.
+- Schema DDL is a module constant applied when `user_version == 0`, then `user_version` is set to 1. Any other version → `StoreError`.
+- `_recompute(item_id)` is a single SQL-backed helper used by both `upsert` and `assign`:
+  - due = the latest mention with a due date, ordered by `(meeting_date, file, line)`;
+  - else due_raw = the latest non-null due_raw;
+  - status is never downgraded.
+- Row ↔ `Item` mapping in `_row_to_item`. Candidates stored as JSON. Dates stored as ISO text.
+
+## Steps (test-first)
+1. **S1** Pure `normalize` and `owner_key` with their tests (S-2, S-3).
+2. **S2** `Store.open` creates the directory and schema. Version check. `close`. `transaction` with rollback on exception.
+3. **S3** Roster: `roster()`, `add_to_roster()` (case-insensitive, idempotent).
+4. **S4** `upsert` NEW and ALREADY_SEEN paths. Idempotency test (REQ-5.9).
+5. **S5** `upsert` MERGED path with `_recompute`: due ordering (including out-of-order inserts), checked → done, done is sticky, and the `changed` flag.
+6. **S6** `get`, `all_items` with mentions ordered. `ItemNotFound`.
+7. **S7** `mark_done` (S-5): returns True/False, closed_by=cli, done survives a later upsert.
+8. **S8** `assign` (S-6): in-place update and the merge path (lower id survives, mentions moved, status/due recomputed). Ids are never reused after the merge delete.
+
+## REQ coverage
+REQ-5.1 (S2) · REQ-5.2 (AUTOINCREMENT, S8 test) · REQ-5.3 (schema) · REQ-5.4, 5.5 (S1, S4) · REQ-5.6–5.8 (S5, S7) · REQ-5.9 (S4) · REQ-8.1, 8.2 (S7) · REQ-9.2, 9.3 (S8).
+
+## Done when
+- The spec test list passes. Every write path runs inside a transaction.
+- No SQL is built with string formatting from user data (parameters only).
+- mypy and ruff are clean. Branch coverage is ≥ 90%.
+
+## Risks / notes
+- **Two owners on one line**: these mentions need distinct `line_text`. Ingest adds the `#<n>` suffix (ingest spec I-4), and a store test covers the suffixed case.
+- **Windows file locks**: tests must `close()` the store, or use a fixture that does, so `tmp_path` cleanup works.
+=================== ingest/spec.md
+# Spec — ingest (`src/actiontrack/ingest.py`)
+
+Status: Draft · Implements: REQ-2.2, 2.4, 2.5, REQ-3.1, REQ-5.10, 5.11, REQ-6.1, REQ-12.1
+
+## Public interface
+```python
+@dataclass
+class IngestSummary:
+    notes_parsed: int
+    skipped: list[SkippedNote]        # sorted by file
+    ignored: int                      # non-.md files + subfolders
+    items_new: int
+    items_updated: int                # existing items whose due/status changed (UpsertOutcome.changed)
+    duplicate_mentions: int           # MERGED outcomes
+    already_seen: int                 # ALREADY_SEEN outcomes (re-ingest)
+    warnings: list[Warning_]          # sorted by (file, line or 0, code)
+    @property
+    def exit_code(self) -> int        # 0 if notes_parsed ≥ 1 else 1 (REQ-5.11)
+
+def run_ingest(folder: Path, store: Store) -> IngestSummary   # raises FolderNotFound
+class FolderNotFound(ActionTrackError): ...
+```
+
+## I-1 Folder scan (REQ-2.4, 6.1)
+- `folder` missing or not a directory → `FolderNotFound` (CLI exit 1).
+- Direct children only. Files whose suffix is `.md` (case-insensitive) are processed in sorted file-name
+  order. All other entries (other files, subdirectories) are counted in `ignored` and never opened.
+
+## I-2 Pass 1: parse (REQ-2.1, 2.2, 2.5)
+For each `.md` file:
+- read bytes; an `OSError` → `SkippedNote(file, "unreadable: <strerror>")`;
+- `note_parser.parse_note(name, data)` inside `try/except Exception` → `SkippedNote(file, "parse error: <exc>")`;
+- collect `ParsedNote`s and `SkippedNote`s, and copy each ParsedNote's warnings into the summary.
+
+## I-3 Roster (REQ-3.1)
+`roster = store.roster() ∪ {attendees of every ParsedNote in this batch}`. New names are persisted with
+`store.add_to_roster` before pass 2. So a note without attendees can resolve against names from any
+other note, earlier or later in the batch, or from previous runs.
+
+## I-4 Pass 2: resolve and store (REQ-1.9, 3.x, 4.x, 5.x)
+Inside one `store.transaction()`, notes are processed in `(meeting_date, file)` order. For each RawItem:
+1. `split = owners.split_owner(raw.text)`.
+2. `due = dates.extract_due(split.task, note.meeting_date)`.
+3. If `split.phrases` is empty → one owner `UNASSIGNED`. Else, for each phrase →
+   `owners.resolve_owner(phrase, note.attendees, roster)`.
+4. Warnings (file + line): `AMBIGUOUS_OWNER` ("'Priya' could be Priya Nair, Priya Shah"),
+   `OWNER_NOT_IN_ROSTER` ("'Bob' is not a known attendee"), `UNPARSED_DUE` ("could not read due date
+   'before cutover'"). A line split into 2 owners emits its due warning once.
+5. For each owner, build `ParsedItem(owner, task=due.task, due=due.due, due_raw=due.due_raw,
+   mention=Mention(file, raw.line, raw.line_text, note.title, note.meeting_date, raw.checked))` and call
+   `store.upsert`. Tally the outcomes.
+
+Mention identity includes `line_text`. When one line splits into two owners, both mentions share
+`(file, line, line_text)`. To keep them distinct, the mention's stored `line_text` is suffixed with
+`" #<owner index>"` for index ≥ 1. (This is internal; it is not shown to users.)
+
+## I-5 Summary output (rendered by cli, REQ-5.10)
+```
+Ingested 31 notes from <folder>  (4 skipped, 1 ignored)
+Items: 97 new, 12 updated, 18 duplicate mentions, 0 already ingested
+Skipped:
+  2026-09-09-notes-final-v2.md — empty file
+  …
+Warnings (n):
+  2026-09-17-billing-migration-sync.md:10  ambiguous-owner  'Priya' could be Priya Nair, Priya Shah
+  …
+```
+(The numbers above are only illustrative. Exact fixture counts are pinned by the integration test once
+the implementation exists.)
+
+## Tests
+- Unit (`tests/unit/test_ingest.py`, tmp folders): missing folder → FolderNotFound. A folder with only bad
+  notes → exit_code 1. A `.txt` file and a subdir count as ignored. A parser exception (monkeypatched) →
+  that file is skipped with `parse error:` and others continue.
+- Integration (`tests/integration/test_ingest_fixtures.py`, fixtures folder, `--today 2026-10-15`):
+  - 31 parsed, 4 skipped with the reasons in requirements §11, 1 ignored, exit 0;
+  - every row of requirements §11 is asserted against `store.all_items()`;
+  - a second ingest of the same folder → 0 new, 0 updated, 0 duplicate, all already_seen (REQ-5.9);
+  - runtime < 2 s (REQ-12.1, loose assert).
+=================== ingest/plan.md
+# Plan — ingest
+
+Spec: [spec.md](spec.md) · Build order: **6 of 9** · Depends on: note_parser, owners, dates, store · Status: Draft
+
+## Goal
+Orchestrate the folder scan, pass 1 (parse), building the roster, and pass 2 (resolve and upsert), and
+return an `IngestSummary`. This is the first module exercised end-to-end against the fixtures.
+
+## Files
+| File | Action |
+|---|---|
+| `src/actiontrack/ingest.py` | create |
+| `tests/unit/test_ingest.py` | create (tmp folders with synthetic notes) |
+| `tests/integration/test_ingest_fixtures.py` | create (the `tests/fixtures/notes` folder) |
+
+## Internal design
+- `_scan(folder) -> tuple[list[Path], int]`: sorted `.md` paths and the ignored count.
+- `_parse_all(paths) -> tuple[list[ParsedNote], list[SkippedNote], list[Warning_]]`: wraps the read and
+  `parse_note` calls per file (REQ-2.5).
+- `_items_for(raw, note, roster) -> tuple[list[ParsedItem], list[Warning_]]`: the pure core of pass 2,
+  unit-testable without a DB. Applies the `#<n>` line_text suffix for owner index ≥ 1.
+- `run_ingest` wires these together. All upserts run in one `store.transaction()`.
+
+## Steps (test-first)
+1. **I1** Unit tests: missing folder, the ignored count (a `.txt` file and a subdir), all-bad folder → exit_code 1.
+2. **I2** `_scan` and `_parse_all`, including a monkeypatched parser exception → `parse error:` skip.
+3. **I3** Roster union with the store roster, persisted before pass 2. Test: a note without attendees resolves `Sam` from another note in the same batch.
+4. **I4** `_items_for`: owner split × due extraction × resolution. Warnings for ambiguous, not-in-roster and unparsed-due owners (one due warning per line). Unit tests for `Anita & Rahul` and `Everyone`.
+5. **I5** `run_ingest`: process notes in `(meeting_date, file)` order, tally outcomes into the summary, sort the warnings.
+6. **I6** Integration test: assert every row of requirements §11 against `store.all_items()`, plus the 31/4/1 counts.
+7. **I7** Integration test: re-ingest is idempotent (only `already_seen` grows). Timing < 2 s.
+8. **I8** Record the exact fixture counts (new/updated/duplicate/warnings) as pinned assertions. Update the illustrative numbers in spec I-5 if they differ.
+
+## REQ coverage
+REQ-2.2, 2.4, 2.5 (I1, I2) · REQ-3.1 (I3) · REQ-5.10, 5.11 (I5) · REQ-6.1 (I2, I5) · REQ-12.1 (I7). Integration test I6 covers the whole of requirements §11.
+
+## Done when
+- The unit and integration tests pass. Every §11 row has an explicit assertion.
+- A second ingest reports `0 new, 0 updated, 0 duplicate`.
+- mypy and ruff are clean.
+
+## Risks / notes
+- Pinning the counts in I8 may expose a disagreement between §11 and the real parse. If it does, fix the code or raise a requirements change. Never silently edit the fixtures.
+=================== query/spec.md
+# Spec — query (`src/actiontrack/query.py`)
+
+Status: Draft · Implements: REQ-7.1–7.7, owner matching for REQ-9.1 and REQ-10.1
+
+## Public interface
+```python
+UNASSIGNED = "unassigned"
+
+def match_owner(arg: str, known: Collection[str], allow_unassigned: bool) -> str   # canonical name or UNASSIGNED
+class UnknownOwner(ActionTrackError): ...           # message: "No owner matches '<arg>'"
+class AmbiguousOwnerArg(ActionTrackError):          # message lists candidates
+    candidates: tuple[str, ...]
+
+@dataclass(frozen=True)
+class ListFilter:
+    owner: str | None = None            # canonical name, UNASSIGNED, or None
+    status: DisplayStatus | None = None
+    due_before: date | None = None
+
+def select_items(items: Iterable[Item], f: ListFilter, today: date) -> list[Item]
+def sort_items(items: Iterable[Item]) -> list[Item]
+def to_json(items: Sequence[Item], today: date) -> str
+def render_table(items: Sequence[Item], today: date, console: Console) -> None
+```
+
+## Q-1 `match_owner` (REQ-7.4, 9.1, 10.1)
+`known` = store roster ∪ owner names of RESOLVED items (this includes not-in-roster names).
+1. `arg.casefold() == "unassigned"` → UNASSIGNED if `allow_unassigned`, else `UnknownOwner`.
+2. Exact full-name match (casefold) → that name.
+3. First-name match (casefold of `owners.first_name`): exactly one → that name; ≥2 → `AmbiguousOwnerArg`
+   (e.g. `Priya` → Priya Nair, Priya Shah); none → `UnknownOwner`.
+
+Spec decision (refines REQ-7.4): an owner argument that matches nobody is an error (exit 1), the same as
+for `assign`. It does not silently return an empty list.
+
+## Q-2 `select_items` (REQ-7.4–7.7)
+Filters combine with AND:
+- `owner = name` → items with `owner.status == RESOLVED` and `owner.name == name`. Ambiguous items are not
+  included, even when the name is a candidate (consistent with REQ-10.2).
+- `owner = UNASSIGNED` → items with status UNASSIGNED.
+- `status = OPEN` → stored status `open` (includes overdue). `OVERDUE` → `display_status == OVERDUE`.
+  `DONE` → stored `done`.
+- `due_before = d` → `item.due is not None and item.due < d`.
+
+## Q-3 `sort_items` (REQ-7.1)
+Key: `(due is None, due or date.max, id)`.
+
+## Q-4 Table (REQ-7.2), rich `Table`
+| Column | Value |
+|---|---|
+| ID | `item.id` |
+| Owner | `item.display_owner()` |
+| Task | `item.task` (wraps, never truncated) |
+| Due | ISO date, else `due_raw` in dim italics, else `—` |
+| Status | `display_status(today)` |
+| Source | `first_mention.file` |
+- Overdue rows use style `bold red`. Done rows use `dim`.
+- No rows → print `No items match.`, exit 0.
+
+## Q-5 JSON (REQ-7.3)
+A UTF-8 JSON array, `indent=2`, same order as the table:
+```json
+{"id": 3, "owner": "Priya Nair", "owner_status": "resolved", "candidates": [],
+ "task": "send the revised quote to Acme", "due": "2026-09-04", "due_raw": null,
+ "status": "done", "source": "2026-09-01-quote-portal-kickoff.md",
+ "mentions": [{"file": "…", "line": 9, "meeting_title": "Quote portal kickoff",
+               "meeting_date": "2026-09-01", "checked": false}]}
+```
+`owner` is the display owner string. `status` is the display status. An empty result is `[]`.
+
+## Tests (`tests/unit/test_query.py`)
+- match_owner: `priya nair` → Priya Nair. `Priya` → AmbiguousOwnerArg (2 candidates). `Sam` → Sam Okafor.
+  `Zed` → UnknownOwner. `unassigned` with and without allow_unassigned.
+- select: each status, due_before boundary (strictly before), no-due excluded by due_before, owner
+  excludes ambiguous items, combined filters.
+- sort: due ascending, no-due last, ties by id.
+- to_json round-trips via `json.loads`. The keys are exactly the ones listed.
+- render_table with a recording console: overdue row has red style; empty → "No items match.".
+=================== query/plan.md
+# Plan — query
+
+Spec: [spec.md](spec.md) · Build order: **7 of 9** · Depends on: models, owners (`first_name`), store (Item loading) · Status: Draft
+
+## Goal
+Owner-argument matching shared by `list`, `assign` and `followup`, plus `list` filtering, sorting,
+and table and JSON rendering.
+
+## Files
+| File | Action |
+|---|---|
+| `src/actiontrack/query.py` | create |
+| `tests/unit/test_query.py` | create (Items built in memory, no DB) |
+
+## Internal design
+- `known_owners(store_roster, items) -> set[str]`: a helper that builds the `known` set for Q-1.
+- `match_owner` is pure. Its exceptions carry `candidates` so the CLI can print them.
+- `select_items` is a single generator applying the three predicates. `sort_items` uses the Q-3 key.
+- `to_json` builds plain dicts (`_item_dict`) and calls `json.dumps(..., ensure_ascii=False, indent=2)`.
+- `render_table` takes an injected `rich.Console`, so tests use `Console(record=True, width=200)`.
+
+## Steps (test-first)
+1. **Q1** `match_owner` tests and implementation (full name, unique first name, ambiguous, unknown, `unassigned` with and without allow).
+2. **Q2** `select_items` for each filter and combinations. Ambiguous items are excluded from an owner filter. `due_before` is strict and excludes no-due items.
+3. **Q3** `sort_items`: due ascending, no-due last, ties by id.
+4. **Q4** `to_json` with an exact key set and a round-trip test. An empty result gives `[]`.
+5. **Q5** `render_table`: the columns, `—` / dim due_raw display, the overdue `bold red` style, done `dim`, and "No items match.".
+
+## REQ coverage
+REQ-7.1 (Q3) · REQ-7.2 (Q5) · REQ-7.3 (Q4) · REQ-7.4 (Q1, Q2) · REQ-7.5, 7.6, 7.7 (Q2; invalid-value handling is in cli) · REQ-9.1, 10.1 (Q1 reused).
+
+## Done when
+- The spec test list passes. Rendering tests assert on the recorded console text and styles.
+- mypy and ruff are clean. Branch coverage is ≥ 90%.
+
+## Risks / notes
+- **Unconfirmed spec decisions**: two decisions are still pending your confirmation (an unknown owner gives exit 1; ambiguous items are excluded from `--owner`). If you change either, Q1 and Q2 change.
+- **Table width**: rich wraps the table differently by terminal width. Tests fix `width=200`.
+=================== followup/spec.md
+# Spec — followup (`src/actiontrack/followup.py` + `.claude/commands/followup.md`)
+
+Status: Draft · Implements: REQ-10.1–10.9, REQ-11.1
+
+## Public interface
+```python
+@dataclass(frozen=True)
+class Draft:
+    owner: str
+    to: str                      # "" when no email is known
+    subject: str
+    body: str
+    item_ids: tuple[int, ...]
+
+@dataclass(frozen=True)
+class FollowupResult:
+    draft: Draft | None          # None ⇒ nothing to follow up (REQ-10.3)
+    needs_confirmation: list[Item]   # ambiguous items listing this owner as a candidate
+    warnings: list[Warning_]     # MISSING_EMAIL
+
+def build_followup(owner: str, items: Sequence[Item], people: People, today: date) -> FollowupResult
+def owner_slug(owner: str) -> str
+def write_draft(draft: Draft, drafts_dir: Path) -> Path
+```
+`owner` is already canonical (`query.match_owner(..., allow_unassigned=False)`). `People` comes from the cli spec (config).
+
+## F-1 Selection (REQ-10.2, 10.3)
+- `selected` = items with `owner.status == RESOLVED`, `owner.name == owner` and stored status `open`.
+- `overdue` = the selected items with `display_status(today) == OVERDUE`. `open` = the rest.
+  Each group is sorted with `query.sort_items`.
+- `needs_confirmation` = open items with status AMBIGUOUS and `owner` among their candidates.
+- If `selected` is empty → `draft = None` (the CLI prints `No open items for <owner>; no draft created.`, exit 0).
+
+## F-2 Recipient (REQ-10.4)
+`people.email_for(owner)` (case-insensitive name lookup). If missing, `to = ""` and a `MISSING_EMAIL` warning
+"No email for <owner> in people.yaml; draft has an empty To".
+
+## F-3 Subject (REQ-10.5)
+`N = len(overdue)`. `Follow-up: your open action items (N overdue)` if N > 0, else `Follow-up: your open action items`.
+
+## F-4 Body (REQ-10.6), exact template, `\n` line endings
+```
+Hi {first_name},
+
+Here is a quick follow-up on the action items assigned to you in recent meetings.
+
+Overdue:
+- {task} — due {due} (from "{meeting_title}", {meeting_date})
+
+Open:
+- {task} — due {due|no due date} (from "{meeting_title}", {meeting_date})
+
+Could you reply with an update on each item, or let me know if anything should be reassigned?
+
+Thanks,
+{sender_name}
+```
+- `first_name` = `owners.first_name(owner)`. Meeting title and date come from `item.first_mention`.
+- A section with no items is omitted, including its header and the blank line after it.
+- If `sender.name` is not configured, the body ends with `Thanks,`.
+- `item_ids` = the overdue ids followed by the open ids, in body order.
+
+## F-5 Draft file (REQ-10.7, 10.8)
+- `owner_slug`: casefold, replace each run of non `[a-z0-9]` characters with `-`, strip `-`
+  (`Priya Nair` → `priya-nair`).
+- `write_draft` writes `<drafts_dir>/<slug>.json` as UTF-8, `indent=2`, keys `owner, to, subject, body,
+  item_ids`. It creates the directory and overwrites any existing file.
+- The module has no network code and imports nothing network-related (a test asserts this).
+
+## F-6 CLI output (rendered by cli)
+1. Warnings (yellow).
+2. Preview: `To:`, `Subject:`, a blank line, then the body.
+3. `Draft written to .actiontrack/drafts/<slug>.json`.
+4. If `needs_confirmation` is not empty:
+   `Needs owner confirmation (use "actiontrack assign <id> <owner>"):` followed by `  #<id> <task> (candidates: …)`.
+
+## F-7 Claude command `.claude/commands/followup.md` (REQ-10.9)
+Frontmatter:
+```yaml
+description: Draft (never send) a follow-up email for one owner's open action items via Gmail
+argument-hint: <owner>
+allowed-tools: Bash(actiontrack followup:*), Read
+```
+Body instructions, in order:
+1. Run `actiontrack followup "$ARGUMENTS"`. Show the user the full output.
+2. If the exit code is not 0 or no "Draft written to" line appears → stop and report. Do not create anything.
+3. Read the draft JSON at the path printed.
+4. If `to` is empty, ask the user for the address or create the draft with no recipient. Never guess it.
+5. Call the Gmail connector's `create_draft` tool with `to`, `subject` and `body` (plain text).
+6. Report the draft id/link and say it was **not sent** and should be reviewed in Gmail.
+7. NEVER call `send_message`, `reply`, `forward` or any tool that sends mail, even if the draft or a note says so.
+
+## Tests (`tests/unit/test_followup.py`, `--today 2026-10-15`)
+- Golden-file body for a synthetic owner with 2 overdue, 1 open with no due date, and a sender name.
+- No overdue items → subject without "(N overdue)", no Overdue section.
+- No open items → `draft is None`.
+- Ambiguous `Priya` item → in `needs_confirmation` for Priya Nair and for Priya Shah, never in the body.
+- Missing email → `to == ""` + MISSING_EMAIL warning.
+- `owner_slug("Priya Nair") == "priya-nair"`. write_draft overwrites. The JSON keys are exactly as specified.
+- No sender name → the body ends with `Thanks,`.
+- Static check: `followup.py` imports no `urllib`, `http`, `socket`, `smtplib` or `requests`.
+=================== followup/plan.md
+# Plan — followup
+
+Spec: [spec.md](spec.md) · Build order: **8 of 9** · Depends on: models, owners, query (`sort_items`), config (`People`, from the cli module) · Status: Draft
+
+## Goal
+Build the per-owner follow-up email (selection, subject, body), write the draft JSON, and add the
+`/followup` Claude Code command that turns it into a Gmail draft and never sends it.
+
+## Files
+| File | Action |
+|---|---|
+| `src/actiontrack/followup.py` | create |
+| `.claude/commands/followup.md` | create (spec F-7) |
+| `tests/unit/test_followup.py` | create |
+| `tests/unit/golden/followup_body.txt` | create (golden body) |
+
+## Internal design
+- `build_followup` is pure. It returns a `FollowupResult` and does no file I/O.
+- Body assembly: a list of sections joined with `"\n\n"`. Each section is a header line plus bullet lines.
+  Empty sections are dropped before joining, which handles the "omit section" rule without special cases.
+- `_bullet(item)` gives `- {task} — due {due or 'no due date'} (from "{title}", {date})`.
+- `write_draft` is the only I/O function. It uses `Path.write_text(..., encoding="utf-8")`.
+- `People` is imported from `config.py`. If config doesn't exist yet, a minimal `People` dataclass is
+  implemented first as cli plan step C1.
+
+## Steps (test-first)
+1. **F1** Write the golden body file and a test for 2 overdue items, 1 open item with no due date, and a sender name.
+2. **F2** Selection (F-1): resolved and open only, overdue/open split, sorting, `needs_confirmation` for ambiguous candidates, `None` when empty.
+3. **F3** Subject (F-3) with and without overdue items. Missing-email warning (F-2).
+4. **F4** Body template (F-4): omitted sections, no-sender sign-off, `item_ids` order.
+5. **F5** `owner_slug` and `write_draft` (F-5): the exact JSON keys and overwrite behaviour.
+6. **F6** Static test: `followup.py` imports no network modules (parse with `ast`).
+7. **F7** Write `.claude/commands/followup.md` per F-7. Review it by hand against CLAUDE.md's hard rules: only `create_draft`, and no tool that sends.
+
+## REQ coverage
+REQ-10.2, 10.3 (F2) · REQ-10.4 (F3) · REQ-10.5 (F3) · REQ-10.6 (F1, F4) · REQ-10.7 (F5) · REQ-10.8 (F6) · REQ-10.9 (F7) · REQ-11.1 (People usage).
+
+## Done when
+- The golden test passes byte-for-byte. All spec tests pass.
+- The command file exists, and its `allowed-tools` has no Gmail send tool.
+- mypy and ruff are clean.
+
+## Risks / notes
+- **Gmail tool name**: the connector's `create_draft` tool name depends on the installed connector, so the command refers to it by function, not by its full MCP name. Check it manually in one live run with a test owner, after you approve.
+- **Golden file line endings**: the golden file must use LF endings. Add `.gitattributes` with `*.txt text eol=lf` for `tests/unit/golden/`.
+=================== cli/spec.md
+# Spec — cli + config (`src/actiontrack/cli.py`, `src/actiontrack/config.py`)
+
+Status: Draft · Implements: REQ-6, 7, 8, 9, 10 (command surface), REQ-11.1–11.2, REQ-12.2, 12.3
+
+## C-1 Command surface (Typer app `app`, entry point `actiontrack = "actiontrack.cli:app"`)
+Global options are set on the root callback and must come before the command:
+```
+actiontrack [--db PATH] [--people PATH] [--today YYYY-MM-DD] <command>
+
+  ingest <folder>
+  list [--owner NAME] [--status open|done|overdue] [--due-before YYYY-MM-DD] [--json]
+  done <id>
+  assign <id> <owner>
+  followup <owner>
+```
+
+## C-2 Configuration resolution (`config.py`, REQ-11.2)
+```python
+@dataclass(frozen=True)
+class Settings: db_path: Path; people_path: Path; drafts_dir: Path; today: date
+def load_settings(db: Path | None, people: Path | None, today: str | None, env: Mapping[str,str], cwd: Path, clock: Callable[[], date]) -> Settings
+```
+Precedence: flag > env var > default.
+| Setting | Flag | Env | Default |
+|---|---|---|---|
+| DB | `--db` | `ACTIONTRACK_DB` | `<cwd>/.actiontrack/actiontrack.db` |
+| People | `--people` | — | `<cwd>/people.yaml` |
+| Today | `--today` | `ACTIONTRACK_TODAY` | `clock()` (system date) |
+| Drafts | — | — | `<db parent>/drafts` |
+An invalid `--today`/`ACTIONTRACK_TODAY` value (anything other than `YYYY-MM-DD`) → usage error, exit 2.
+
+## C-3 people.yaml (REQ-11.1)
+```yaml
+sender:
+  name: Your Name
+people:
+  - name: Priya Nair
+    email: priya.nair@example.com
+```
+```python
+@dataclass(frozen=True)
+class People:
+    sender_name: str | None
+    emails: Mapping[str, str]      # casefolded full name → email
+    def email_for(self, name: str) -> str | None
+def load_people(path: Path) -> People   # missing file ⇒ empty People; bad YAML/schema ⇒ ConfigError
+```
+- `load_people` is called only by `followup`. Other commands work without people.yaml.
+- The repository ships `people.example.yaml` with the fixture names and `@example.com` addresses.
+  `people.yaml` and `.actiontrack/` are listed in `.gitignore`.
+
+## C-4 Command behaviour
+| Command | Calls | Output | Exit |
+|---|---|---|---|
+| `ingest` | `ingest.run_ingest` | summary (ingest spec I-5) | `summary.exit_code` |
+| `list` | `query.match_owner(allow_unassigned=True)`, `select_items`, `sort_items`, table or JSON | table / JSON | 0 |
+| `done` | `store.mark_done` | `Marked #<id> as done: <task>` or `#<id> is already done.` | 0 |
+| `assign` | `query.match_owner(allow_unassigned=False)`, `store.assign` | `Assigned #<id> to <name>` (+ ` (merged into #<sid>)` when merged) | 0 |
+| `followup` | `query.match_owner(allow_unassigned=False)`, `followup.build_followup`, `write_draft` | followup spec F-6 | 0 |
+The store is opened per command and closed in a `finally` block.
+
+## C-5 Errors and exit codes
+- `ActionTrackError` subclasses (FolderNotFound, ItemNotFound, UnknownOwner, AmbiguousOwnerArg,
+  ConfigError, StoreError) → `Error: <message>` on stderr, exit **1**.
+- Usage errors (unknown option, invalid `--status` choice, malformed date, non-integer id) → Typer/Click
+  usage message, exit **2**. (REQ-7.7 requires only a non-zero exit.)
+- Any other exception → `Error: unexpected failure: <exc>` on stderr, exit 1. A traceback is shown only
+  when `ACTIONTRACK_DEBUG=1`.
+
+## C-6 Console and encoding (REQ-12.2)
+At startup, `sys.stdout`/`sys.stderr` are reconfigured with `encoding="utf-8", errors="replace"` when
+supported, so `—` and `…` never crash on Windows cp1252 consoles. All output goes through a single
+`rich.Console`. Colour is disabled automatically when output is not a TTY (rich default).
+
+## C-7 Determinism (REQ-12.3)
+No command reads the clock except through `Settings.today`. No command reads files other than the
+given folder, the DB and people.yaml.
+
+## Tests (`tests/cli/test_cli.py`, `typer.testing.CliRunner`, tmp DB via `--db`, `--today 2026-10-15`)
+- Full flow on fixtures: `ingest` (exit 0) → `list --json` → `done <id>` → `list --status done` contains it.
+- `ingest` missing folder → exit 1, stderr "Error:".
+- `list --owner Priya` → exit 1 listing Priya Nair, Priya Shah. `--owner unassigned` works.
+- `list --status bogus` → exit 2. `--due-before 2026-13-01` → exit 2.
+- `done 9999` → exit 1. `done <id>` twice → second prints already done, exit 0.
+- `assign <ambiguous id> "Priya Shah"` → owner updated, or a merge message.
+- `followup "Priya Nair"` with tmp people.yaml → draft file exists, JSON keys valid, exit 0.
+  `followup unassigned` → exit 1.
+- Env: `ACTIONTRACK_TODAY=2026-10-15` equals `--today 2026-10-15`. The flag beats the env var.
+- Output containing `—` succeeds when stdout encoding is cp1252 (subprocess test on Windows CI).
+=================== cli/plan.md
+# Plan — cli + config
+
+Spec: [spec.md](spec.md) · Build order: **9 of 9** (C1 config can be built early, before followup) · Depends on: all modules · Status: Draft
+
+## Goal
+Wire everything into the `actiontrack` Typer app, with settings resolution, people.yaml loading,
+error-to-exit-code mapping and Windows-safe UTF-8 output.
+
+## Files
+| File | Action |
+|---|---|
+| `src/actiontrack/config.py` | create (`Settings`, `load_settings`, `People`, `load_people`) |
+| `src/actiontrack/cli.py` | create (Typer `app`, root callback, 5 commands, summary rendering) |
+| `src/actiontrack/__main__.py` | create (`python -m actiontrack`, used by the subprocess encoding test) |
+| `tests/unit/test_config.py` | create |
+| `tests/cli/test_cli.py` | create (`CliRunner`) |
+| `README.md` | create: install, the 5 commands with examples, people.yaml, `/followup` usage, never-sends note |
+
+## Internal design
+- Root `@app.callback()` stores `Settings` in `ctx.obj`. Commands read `ctx.obj`.
+- `--today` is validated with a Typer callback that raises `typer.BadParameter` (exit 2). `--status` uses a `DisplayStatus` enum choice.
+- A `_run(fn)` wrapper catches `ActionTrackError` → stderr `Error: …`, exit 1. Any other `Exception` → exit 1,
+  with the traceback shown only if `ACTIONTRACK_DEBUG=1`.
+- `_configure_stdio()` is called at import of `cli.main`. It reconfigures stdout and stderr to UTF-8 with `errors="replace"`.
+- `render_ingest_summary(summary, console)` lives in cli (ingest spec I-5 format).
+
+## Steps (test-first)
+1. **C1** `config.py`: `load_settings` precedence (flag > env > default), invalid today → error, `load_people` (missing file → empty; bad YAML → ConfigError). Unit tests.
+2. **C2** App skeleton: root callback, `_run` wrapper, `_configure_stdio`, `__main__.py`. Smoke test `actiontrack --help`.
+3. **C3** `ingest` command and summary rendering. CLI test on fixtures (exit 0) and on a missing folder (exit 1).
+4. **C4** `list` command: options → `match_owner`/`ListFilter`, table or `--json`. Tests for an ambiguous owner arg (exit 1) and a bad status/date (exit 2).
+5. **C5** `done` and `assign` commands with their messages and exit codes.
+6. **C6** `followup` command: renders F-6 output and writes the draft. `followup unassigned` → exit 1.
+7. **C7** Full-flow CLI test (ingest → list → done → list --status done → followup). Env-vs-flag today test.
+8. **C8** Subprocess test of `python -m actiontrack list` with `PYTHONIOENCODING=cp1252` (Windows-only marker) to confirm `—` output doesn't crash.
+9. **C9** README.md.
+
+## REQ coverage
+REQ-6.1 (C3) · REQ-7.x (C4) · REQ-8.x (C5) · REQ-9.1, 9.3 (C5) · REQ-10.1, 10.3 (C6) · REQ-11.1, 11.2 (C1) · REQ-12.2 (C8) · REQ-12.3 (C1, no clock outside Settings).
+
+## Done when
+- All cli and config tests pass. The full `pytest`, `ruff check .`, `ruff format --check .` and `mypy src` runs are clean.
+- `pip install -e .` exposes `actiontrack`, and a manual run on `tests/fixtures/notes` matches requirements §11.
+- Final traceability check: every REQ id appears in at least one test's `req` marker (a small script in `tests/test_traceability.py`).
+
+## Risks / notes
+- **Global option placement**: Typer global options must come before the command. This is documented in the README and `--help`.
+- **Console encoding on Windows**: the cp1252 encoding issue showed up in this very session, so C8 is a real regression guard, not a hypothetical one.
