@@ -1,0 +1,11 @@
+.actiontrack/
+people.yaml
+__pycache__/
+.venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+mcp-server.log

@@ -1,0 +1,155 @@
+﻿ID,Title,Module,Area,REQ,Rule,Type,Priority,Level,Preconditions,Test Data,Steps,Expected Result,Automation,Status
+TC-DAT-001,Every REQ-4.7 acceptance example resolves to the documented due date,dates,Acceptance and business flows,"REQ-4.7, REQ-4.2, REQ-4.3, REQ-4.1","D-2, D-4",Flow,P1,Unit,None,"one row per REQ-4.7 example; task text = `do the thing <phrase>`
+| Meeting | Phrase | Expected due |
+|---|---|---|
+| 2026-09-01 | by Friday | 2026-09-04 |
+| 2026-09-03 | by Monday | 2026-09-07 |
+| 2026-09-03 | by end of next week | 2026-09-11 |
+| 2026-09-14 | by Wed 16 Sep | 2026-09-16 |
+| 2026-09-18 | by Mon | 2026-09-21 |
+| 2026-09-21 | by EOD tomorrow | 2026-09-22 |
+| 2026-09-30 | by Oct 3rd | 2026-10-03 |
+| 2026-09-30 | by mid-October | 2026-10-15 |
+| 2026-09-30 | results due 15 October | 2026-10-15 |
+| 2026-10-02 | by 10% — proposal by 2026-10-09 | 2026-10-09 |
+| 2026-10-05 | by next Tuesday | 2026-10-06 |
+| 2026-10-08 | by EOD | 2026-10-08 |
+| 2026-09-29 | from 9 Oct | 2026-10-09 |
+| 2026-09-14 | by end of month | 2026-09-30 |","1. For each row call `extract_due(""do the thing <phrase>"", <meeting>)`.",due equals the Expected due column for every row; due_raw is None for every row.,tests/unit/test_dates.py::test_req_4_7_acceptance_examples,Ready
+TC-DAT-002,All due dates in a real note resolve against that note's meeting date,dates,Acceptance and business flows,"REQ-4.1, REQ-4.2, REQ-4.3, REQ-4.5",D-4,Flow,P1,Integration,"Fixture `tests/fixtures/notes/2026-09-03-billing-migration-sync.md` (meeting 2026-09-03, Thu)","task parts after owner split (owners.split_owner), lines 9–12
+| Line | Task part | Expected due | Expected due_raw | Expected task |
+|---|---|---|---|---|
+| 9 | export last quarter invoices by 10 Sep | 2026-09-10 | None | export last quarter invoices |
+| 10 | review the schema mapping doc by Monday | 2026-09-07 | None | review the schema mapping doc |
+| 11 | draft the test plan for invoice rounding by end of next week | 2026-09-11 | None | draft the test plan for invoice rounding |
+| 12 | snapshot the production DB before cutover | None | before cutover | snapshot the production DB before cutover |","1. Read the fixture, take each checkbox line, split the owner with `owners.split_owner`.
+2. Call `extract_due(task_part, date(2026, 9, 3))` for each.",each row matches the table exactly.,tests/integration/test_dates_fixtures.py::test_billing_sync_note_due_dates,Ready
+TC-DAT-003,Long multi-section note (Q4 offsite) resolves every due phrase correctly,dates,Acceptance and business flows,"REQ-4.1, REQ-4.2, REQ-4.3, REQ-4.6","D-2, D-4",Flow,P1,Integration,"Fixture `tests/fixtures/notes/2026-09-30-q4-offsite.md` (meeting 2026-09-30, Wed)","| Line | Task part | Expected due | Expected task |
+|---|---|---|---|
+| 9 | finalise the Q4 sales targets by Oct 3rd | 2026-10-03 | finalise the Q4 sales targets |
+| 10 | validate targets against the budget by Oct 5th | 2026-10-05 | validate targets against the budget |
+| 11 | run the customer survey, results due 15 October | 2026-10-15 | run the customer survey, results |
+| 12 | propose the on-call rotation by mid-October | 2026-10-15 | propose the on-call rotation |
+| 16 | own the hiring plan for the two QA roles | None | own the hiring plan for the two QA roles |
+| 17 | prepare the architecture overview by Friday | 2026-10-02 | prepare the architecture overview |
+| 18 | submit their Q4 goals by 7 Oct | 2026-10-07 | submit their Q4 goals |","1. For each line, split the owner, then call `extract_due(task_part, date(2026, 9, 30))`.",each row matches the table; due_raw is None on every row.,tests/integration/test_dates_fixtures.py::test_offsite_note_due_dates,Ready
+TC-DAT-004,ISO meeting date is parsed,dates,Meeting date parsing,REQ-1.4,D-1,Positive,P1,Unit,None,"`""2026-09-01""`, `""  2026-09-01  ""`",1. Call `parse_meeting_date` with each value.,"both return date(2026, 9, 1).",tests/unit/test_dates.py::test_meeting_date_iso,Ready
+TC-DAT-005,"Long-form meeting date ""9 September 2026"" is parsed",dates,Meeting date parsing,REQ-1.4,D-1,Positive,P1,Unit,None,"`""9 September 2026""` (header of `2026-09-09-qa-standup.md`)","1. Call `parse_meeting_date(""9 September 2026"")`.","date(2026, 9, 9).",tests/unit/test_dates.py::test_meeting_date_day_month_year,Ready
+TC-DAT-006,Meeting date with weekday prefix is parsed,dates,Meeting date parsing,REQ-1.4,D-1,Positive,P1,Unit,None,"`""Monday, 14 September 2026""` (header of `2026-09-14-onboarding-flow-design.md`), `""Monday 14 September 2026""`",1. Call `parse_meeting_date` with each value.,"both return date(2026, 9, 14).",tests/unit/test_dates.py::test_meeting_date_with_weekday_prefix,Ready
+TC-DAT-007,Month abbreviations and letter case are accepted in meeting dates,dates,Meeting date parsing,REQ-1.4,D-1,Positive,P2,Unit,None,"| Input | Expected |
+|---|---|
+| 9 sep 2026 | 2026-09-09 |
+| 9 SEPTEMBER 2026 | 2026-09-09 |
+| 14 Sept 2026 | 2026-09-14 |
+| mon, 14 sep 2026 | 2026-09-14 |",1. Call `parse_meeting_date` with each input.,each returns the Expected column.,tests/unit/test_dates.py::test_meeting_date_abbreviations_and_case,Ready
+TC-DAT-008,Free-text meeting date is rejected,dates,Meeting date parsing,REQ-1.4,D-1,Negative,P1,Unit,None,"`""sometime last week""` (header of `2026-10-03-sales-pipeline.md`), `""last Tuesday""`, `""09/09/2026""`, `""2026-9-1""`",1. Call `parse_meeting_date` with each value.,every call returns None and none raise.,tests/unit/test_dates.py::test_meeting_date_free_text_rejected,Ready
+TC-DAT-009,Impossible calendar dates and empty values are rejected,dates,Meeting date parsing,REQ-1.4,D-1,Boundary,P2,Unit,None,"`""2026-02-30""`, `""31 September 2026""`, `""2026-13-01""`, `""""`, `""   ""`",1. Call `parse_meeting_date` with each value.,every call returns None and none raise.,tests/unit/test_dates.py::test_meeting_date_impossible_or_empty,Ready
+TC-DAT-010,A date object from YAML frontmatter is returned unchanged; weekday is not cross-checked,dates,Meeting date parsing,REQ-1.4,D-1,Edge,P2,Unit,None,"`date(2026, 9, 16)`; `""Tuesday, 14 September 2026""` (14 Sep 2026 is a Monday)","1. Call `parse_meeting_date(date(2026, 9, 16))`.
+2. Call `parse_meeting_date(""Tuesday, 14 September 2026"")`.","step 1 returns date(2026, 9, 16); step 2 returns date(2026, 9, 14).",tests/unit/test_dates.py::test_meeting_date_object_passthrough_and_weekday_ignored,Ready
+TC-DAT-011,A weekday resolves to its first occurrence after the meeting,dates,Weekday resolution,REQ-4.2,D-2,Positive,P1,Unit,None,"anchor 2026-09-01 (Tue)
+| Expr | Expected |
+|---|---|
+| wednesday | 2026-09-02 |
+| thursday | 2026-09-03 |
+| friday | 2026-09-04 |
+| saturday | 2026-09-05 |
+| sunday | 2026-09-06 |
+| monday | 2026-09-07 |
+| tuesday | 2026-09-08 |","1. Call `parse_date_expr(expr, date(2026, 9, 1))` for each row.",each returns the Expected column.,tests/unit/test_dates.py::test_weekday_first_occurrence_after_anchor,Ready
+TC-DAT-012,"A weekday that equals the meeting's weekday means next week, not the same day",dates,Weekday resolution,REQ-4.2,D-2,Boundary,P1,Unit,None,"anchor 2026-09-18 (Fri), expr `friday`; anchor 2026-09-01 (Tue), expr `tuesday`","1. Call `parse_date_expr(""friday"", date(2026, 9, 18))`.
+2. Call `parse_date_expr(""tuesday"", date(2026, 9, 1))`.",2026-09-25 and 2026-09-08 respectively.,tests/unit/test_dates.py::test_same_weekday_rolls_to_next_week,Ready
+TC-DAT-013,"""next <weekday>"" resolves exactly like the bare weekday",dates,Weekday resolution,REQ-4.2,D-2,Positive,P1,Unit,None,"anchor 2026-10-05 (Mon): `next tuesday`, `tuesday`; anchor 2026-09-18 (Fri): `next friday`, `friday`",1. Resolve each pair with `parse_date_expr`.,2026-10-06 for both Tuesday forms; 2026-09-25 for both Friday forms.,tests/unit/test_dates.py::test_next_weekday_equals_bare_weekday,Ready
+TC-DAT-014,Weekday abbreviations are recognised,dates,Weekday resolution,REQ-4.2,D-2,Positive,P2,Unit,None,"anchor 2026-09-01 (Tue)
+| Expr | Expected |
+|---|---|
+| wed | 2026-09-02 |
+| thu | 2026-09-03 |
+| thur | 2026-09-03 |
+| thurs | 2026-09-03 |
+| fri | 2026-09-04 |
+| sat | 2026-09-05 |
+| sun | 2026-09-06 |
+| mon | 2026-09-07 |
+| tue | 2026-09-08 |
+| tues | 2026-09-08 |","1. Call `parse_date_expr(expr, date(2026, 9, 1))` for each row.",each returns the Expected column.,tests/unit/test_dates.py::test_weekday_abbreviations,Ready
+TC-DAT-015,Weekday resolution crosses a month boundary,dates,Weekday resolution,REQ-4.2,D-2,Boundary,P2,Unit,None,"`2026-09-30-standup.md` line ""Priya to share the Q4 roadmap draft by Friday"", meeting 2026-09-30 (Wed); anchor 2026-12-30 (Wed) expr `monday`","1. Call `extract_due(""share the Q4 roadmap draft by Friday"", date(2026, 9, 30))`.
+2. Call `parse_date_expr(""monday"", date(2026, 12, 30))`.",step 1 due 2026-10-02; step 2 returns 2027-01-04.,tests/unit/test_dates.py::test_weekday_crosses_month_and_year,Ready
+TC-DAT-016,"""tomorrow"" is the day after the meeting",dates,Relative keyword forms,REQ-4.2,D-2,Positive,P1,Unit,None,"`2026-09-10-acme-renewal-prep.md` line 9 task ""pull Acme's usage report for the last 6 months by tomorrow"" (meeting 2026-09-10); `2026-10-14-acme-renewal-wrapup.md` line 9 ""send the final contract to legal by tomorrow"" (meeting 2026-10-14)",1. Call `extract_due` for each task with its meeting date.,"due 2026-09-11 with task ""pull Acme's usage report for the last 6 months""; due 2026-10-15 with task ""send the final contract to legal"".",tests/unit/test_dates.py::test_tomorrow_is_meeting_plus_one,Ready
+TC-DAT-017,"""EOD"" is the meeting day itself",dates,Relative keyword forms,REQ-4.2,D-2,Positive,P1,Unit,None,"task ""circulate the go/no-go summary by EOD"", meeting 2026-10-08 (`2026-10-08-billing-go-no-go.md`); task ""log the three new leads in CRM by EOD"", meeting 2026-10-10",1. Call `extract_due` for each.,due 2026-10-08 and 2026-10-10 respectively.,tests/unit/test_dates.py::test_eod_is_meeting_day,Ready
+TC-DAT-018,"""EOD tomorrow"" is the day after the meeting (not the meeting day)",dates,Relative keyword forms,REQ-4.2,D-2,Positive,P1,Unit,None,"task ""write the postmortem by EOD tomorrow"", meeting 2026-09-21 (`2026-09-21-incident-review.md`)","1. Call `extract_due(""write the postmortem by EOD tomorrow"", date(2026, 9, 21))`.","due 2026-09-22; task ""write the postmortem"".",tests/unit/test_dates.py::test_eod_tomorrow_is_meeting_plus_one,Ready
+TC-DAT-019,"""end of next week"" is the Friday of the following Mon–Sun week",dates,Relative keyword forms,REQ-4.2,D-2,Positive,P1,Unit,None,anchor 2026-09-03 (Thu),"1. Call `parse_date_expr(""end of next week"", date(2026, 9, 3))`.",2026-09-11.,tests/unit/test_dates.py::test_end_of_next_week,Ready
+TC-DAT-020,"""end of next week"" at the edges of a week",dates,Relative keyword forms,REQ-4.2,D-2,Boundary,P2,Unit,None,"| Anchor | Weekday | Expected |
+|---|---|---|
+| 2026-09-06 | Sun (last day of week starting 08-31) | 2026-09-11 |
+| 2026-09-07 | Mon (first day of week starting 09-07) | 2026-09-18 |
+| 2026-09-04 | Fri | 2026-09-11 |","1. Call `parse_date_expr(""end of next week"", anchor)` for each row.",each returns the Expected column.,tests/unit/test_dates.py::test_end_of_next_week_week_edges,Ready
+TC-DAT-021,"""end of month"" / ""end of the month"" is the last day of the meeting's month",dates,Relative keyword forms,REQ-4.2,D-2,Boundary,P1,Unit,None,"| Anchor | Expr | Expected |
+|---|---|---|
+| 2026-09-14 | end of month | 2026-09-30 |
+| 2026-09-14 | end of the month | 2026-09-30 |
+| 2026-09-30 | end of month | 2026-09-30 |
+| 2028-02-10 | end of month | 2028-02-29 |
+| 2026-02-10 | end of month | 2026-02-28 |","1. Call `parse_date_expr(expr, anchor)` for each row.",each returns the Expected column (meeting on the last day → that same day; leap year handled).,tests/unit/test_dates.py::test_end_of_month,Ready
+TC-DAT-022,"""end of <Month>"" is the last day of that month's next occurrence",dates,Relative keyword forms,"REQ-4.2, REQ-4.4",D-2,Boundary,P2,Unit,None,"| Anchor | Expr | Expected |
+|---|---|---|
+| 2026-09-30 | end of October | 2026-10-31 |
+| 2026-09-14 | end of September | 2026-09-30 |
+| 2026-12-20 | end of January | 2027-01-31 |
+| 2026-10-20 | end of Sep | 2027-09-30 |","1. Call `parse_date_expr(expr, anchor)` for each row.",each returns the Expected column.,tests/unit/test_dates.py::test_end_of_named_month,Ready
+TC-DAT-023,"""mid-<Month>"" is the 15th, with year inference",dates,Relative keyword forms,"REQ-4.2, REQ-4.4","D-2, D-3",Positive,P2,Unit,None,"| Anchor | Expr | Expected |
+|---|---|---|
+| 2026-09-30 | mid-October | 2026-10-15 |
+| 2026-09-30 | mid october | 2026-10-15 |
+| 2026-10-15 | mid-October | 2026-10-15 |
+| 2026-10-20 | mid-October | 2027-10-15 |","1. Call `parse_date_expr(expr, anchor)` for each row.",each returns the Expected column (the 15th on the meeting day counts; after it rolls to next year).,tests/unit/test_dates.py::test_mid_month,Ready
+TC-DAT-024,ISO due date is taken as-is,dates,Absolute dates and year inference,REQ-4.3,D-2,Positive,P1,Unit,None,"`2026-09-01-quote-portal-kickoff.md` task ""set up the staging environment by 2026-09-08"", meeting 2026-09-01","1. Call `extract_due(""set up the staging environment by 2026-09-08"", date(2026, 9, 1))`.","due 2026-09-08; task ""set up the staging environment"".",tests/unit/test_dates.py::test_iso_due_date,Ready
+TC-DAT-025,Day-month forms with optional weekday prefix,dates,Absolute dates and year inference,REQ-4.3,D-2,Positive,P1,Unit,None,"| Anchor | Expr | Expected |
+|---|---|---|
+| 2026-09-03 | 10 Sep | 2026-09-10 |
+| 2026-09-30 | 15 October | 2026-10-15 |
+| 2026-09-14 | Wed 16 Sep | 2026-09-16 |
+| 2026-09-14 | 18 Sep | 2026-09-18 |
+| 2026-09-29 | Saturday 10 Oct | 2026-10-10 |
+| 2026-09-29 | Saturday, 10 Oct | 2026-10-10 |
+| 2026-10-09 | 23 Oct | 2026-10-23 |","1. Call `parse_date_expr(expr, anchor)` for each row.",each returns the Expected column.,tests/unit/test_dates.py::test_day_month_forms,Ready
+TC-DAT-026,Month-day forms with ordinal suffixes,dates,Absolute dates and year inference,"REQ-4.3, REQ-4.4","D-2, D-3",Positive,P1,Unit,None,"| Anchor | Expr | Expected |
+|---|---|---|
+| 2026-09-30 | Oct 3rd | 2026-10-03 |
+| 2026-09-30 | Oct 5th | 2026-10-05 |
+| 2026-09-30 | October 1st | 2026-10-01 |
+| 2026-09-30 | Oct 22nd | 2026-10-22 |
+| 2026-09-30 | oct 3, 2027 | 2027-10-03 |","1. Call `parse_date_expr(expr, anchor)` for each row.",each returns the Expected column.,tests/unit/test_dates.py::test_month_day_forms_with_ordinals,Ready
+TC-DAT-027,An explicit year in a day-month form is respected even if in the past,dates,Absolute dates and year inference,REQ-4.3,D-2,Edge,P3,Unit,None,"anchor 2026-09-30, expr `10 Sep 2026`","1. Call `parse_date_expr(""10 Sep 2026"", date(2026, 9, 30))`.",2026-09-10 (no year inference when the year is given).,tests/unit/test_dates.py::test_explicit_year_not_inferred,Ready
+TC-DAT-028,Year omitted and the date is before the meeting → next year,dates,Absolute dates and year inference,REQ-4.4,D-3,Boundary,P1,Unit,None,"| Anchor | Expr | Expected |
+|---|---|---|
+| 2026-12-20 | 5 Jan | 2027-01-05 |
+| 2026-10-14 | 10 Oct | 2027-10-10 |
+| 2026-12-31 | Jan 1st | 2027-01-01 |","1. Call `parse_date_expr(expr, anchor)` for each row.",each returns the Expected column.,tests/unit/test_dates.py::test_year_rolls_forward_when_date_before_meeting,Ready
+TC-DAT-029,Year omitted and the date equals the meeting day → same day,dates,Absolute dates and year inference,REQ-4.4,D-3,Boundary,P2,Unit,None,"`2026-10-08-billing-go-no-go.md` task ""freeze invoice edits from 9 Oct"", meeting 2026-10-08; synthetic anchor 2026-10-09 expr `9 Oct`","1. Call `extract_due(""freeze invoice edits from 9 Oct"", date(2026, 10, 8))`.
+2. Call `parse_date_expr(""9 Oct"", date(2026, 10, 9))`.",step 1 due 2026-10-09; step 2 returns 2026-10-09 (on or after includes the meeting day).,tests/unit/test_dates.py::test_year_inference_same_day_counts,Ready
+TC-DAT-030,Impossible absolute dates do not parse,dates,Absolute dates and year inference,"REQ-4.3, REQ-4.5","D-2, D-4",Negative,P2,Unit,None,"anchor 2026-09-01; exprs `31 Sep`, `30 Feb`, `2026-09-31`, `Sep 0`; task ""send the slides by 31 Sep""","1. Call `parse_date_expr` for each expr.
+2. Call `extract_due(""send the slides by 31 Sep"", date(2026, 9, 1))`.","every expr returns None; step 2 returns due None, due_raw ""by 31 Sep"", task ""send the slides by 31 Sep"".",tests/unit/test_dates.py::test_impossible_absolute_dates,Ready
+TC-DAT-031,The last parseable marker wins and earlier markers stay in the task,dates,Due phrase extraction,REQ-4.1,D-4,Positive,P1,Unit,None,"`2026-10-02-finance-sync.md` line ""Sam to cut cloud costs by 10% — proposal by 2026-10-09""; task part ""cut cloud costs by 10% — proposal by 2026-10-09""; meeting 2026-10-02","1. Call `extract_due(task_part, date(2026, 10, 2))`.","due 2026-10-09; task ""cut cloud costs by 10% — proposal""; due_raw None.",tests/unit/test_dates.py::test_last_parseable_marker_wins,Ready
+TC-DAT-032,Separators before the due phrase are trimmed from the task,dates,Due phrase extraction,REQ-4.1,D-4,Positive,P1,Unit,None,"| Meeting | Task part | Expected task | Expected due |
+|---|---|---|---|
+| 2026-09-08 | send revised quote to Acme — by Friday | send revised quote to Acme | 2026-09-11 |
+| 2026-09-08 | send revised quote to Acme - by Friday | send revised quote to Acme | 2026-09-11 |
+| 2026-09-08 | send revised quote to Acme, by Friday | send revised quote to Acme | 2026-09-11 |","1. Call `extract_due(task_part, meeting)` for each row.",each row matches the table.,tests/unit/test_dates.py::test_separators_before_due_trimmed,Ready
+TC-DAT-033,Every marker word introduces a due date,dates,Due phrase extraction,REQ-4.1,D-4,Positive,P1,Unit,None,"| Marker | Meeting | Task part (fixture) | Expected due | Expected task |
+|---|---|---|---|---|
+| by | 2026-09-22 | fix the pagination bug by Wednesday | 2026-09-23 | fix the pagination bug |
+| on | 2026-10-06 | demo the portal to Acme on 2026-10-14 | 2026-10-14 | demo the portal to Acme |
+| due | 2026-09-30 | run the customer survey, results due 15 October | 2026-10-15 | run the customer survey, results |
+| from | 2026-09-29 | freeze invoice edits from 9 Oct | 2026-10-09 | freeze invoice edits |
+| before | 2026-09-01 | send the deck before Friday | 2026-09-04 | send the deck |","1. Call `extract_due(task_part, meeting)` for each row.",each row matches the table; due_raw None.,tests/unit/test_dates.py::test_each_marker_word,Ready
+TC-DAT-034,Marker words and date expressions are case-insensitive,dates,Due phrase extraction,REQ-4.1,D-4,Edge,P3,Unit,None,"meeting 2026-09-01; task parts ""send quote BY FRIDAY"", ""send quote By friday"", ""send quote by EOD""",1. Call `extract_due` for each.,"due 2026-09-04, 2026-09-04, 2026-09-01; task ""send quote"" in all three.",tests/unit/test_dates.py::test_markers_case_insensitive,Ready
+TC-DAT-035,"An unparseable ""before"" phrase is kept as due_raw and in the task",dates,Due phrase extraction,"REQ-4.5, REQ-4.1",D-4,Negative,P1,Unit,None,"`2026-09-03-billing-migration-sync.md` task ""snapshot the production DB before cutover"", meeting 2026-09-03","1. Call `extract_due(""snapshot the production DB before cutover"", date(2026, 9, 3))`.","due None; due_raw ""before cutover""; task ""snapshot the production DB before cutover"" (unchanged).",tests/unit/test_dates.py::test_unparsed_before_phrase_kept_as_due_raw,Ready
+TC-DAT-036,"An unparseable multi-word phrase after ""before"" is captured completely",dates,Due phrase extraction,REQ-4.5,D-4,Negative,P2,Unit,None,"`2026-09-18-design-review.md` line 14 task part ""review the prototype before the next review"", meeting 2026-09-18","1. Call `extract_due(""review the prototype before the next review"", date(2026, 9, 18))`.","due None; due_raw ""before the next review""; task unchanged.",tests/unit/test_dates.py::test_unparsed_before_multiword,Ready
+TC-DAT-037,"Unparsed ""on"" / ""from"" phrases are ordinary task words (no due_raw)",dates,Due phrase extraction,REQ-4.5,D-4,Negative,P2,Unit,None,"meeting 2026-10-13; task parts ""collect beta feedback from Acme"", ""agree on the component API"", ""audit colour contrast on the dashboard""",1. Call `extract_due` for each.,due None and due_raw None for all three; task unchanged.,tests/unit/test_dates.py::test_unparsed_on_from_are_not_due_raw,Ready
+TC-DAT-038,"Text without any marker has no due date (""for November"")",dates,Due phrase extraction,REQ-4.6,D-4,Positive,P1,Unit,None,"`2026-10-14-acme-renewal-wrapup.md` line 10 task ""schedule the quarterly business review for November"", meeting 2026-10-14","1. Call `extract_due(""schedule the quarterly business review for November"", date(2026, 10, 14))`.",due None; due_raw None; task unchanged.,tests/unit/test_dates.py::test_for_month_is_not_a_due_date,Ready
+TC-DAT-039,"""for <date>"" is not a marker even when followed by a valid date",dates,Due phrase extraction,REQ-4.6,D-4,Edge,P2,Unit,None,"`2026-09-29-billing-cutover-planning.md` line 11 task ""schedule cutover for Saturday 10 Oct"", meeting 2026-09-29","1. Call `extract_due(""schedule cutover for Saturday 10 Oct"", date(2026, 9, 29))`.",due None; due_raw None; task unchanged (see Spec gaps: business observation).,tests/unit/test_dates.py::test_for_date_is_not_a_marker,Ready
+TC-DAT-040,A marker followed by text that is a date plus extra words does not parse,dates,Due phrase extraction,REQ-4.1,D-4,Edge,P2,Unit,None,"meeting 2026-09-30; task part ""prepare the architecture overview by Friday afternoon""","1. Call `extract_due(""prepare the architecture overview by Friday afternoon"", date(2026, 9, 30))`.","due None; due_raw ""by Friday afternoon""; task unchanged (the remainder must parse in full).",tests/unit/test_dates.py::test_remainder_must_parse_in_full,Ready
+TC-DAT-041,Marker letters inside another word are not markers,dates,Due phrase extraction,REQ-4.1,D-4,Edge,P3,Unit,None,"meeting 2026-09-01; task parts ""update the standby Friday rota"", ""review the ondemand pricing""",1. Call `extract_due` for each.,"due None, due_raw None, task unchanged for both.",tests/unit/test_dates.py::test_marker_must_be_whole_word,Ready
+TC-DAT-042,"When no marker parses, due_raw comes from the last by/due/before marker",dates,Due phrase extraction,REQ-4.5,D-4,Edge,P2,Unit,None,"meeting 2026-09-01; task part ""send the report by Friday before cutover""; task part ""send the report before cutover on the portal""",1. Call `extract_due` for each.,"first: due None, due_raw ""before cutover"", task unchanged; second: due None, due_raw ""before cutover on the portal"", task unchanged.",tests/unit/test_dates.py::test_due_raw_from_last_warning_marker,Ready
+TC-DAT-043,Results never depend on the system clock,dates,Determinism,"REQ-4.2, REQ-4.4","D-2, D-3",Idempotency,P1,Unit,"System date patched to 2030-01-01 (e.g. freezegun or monkeypatching `datetime.date` in the module), and `date.today` made to raise if called","the 14 rows of TC-DAT-001; plus `parse_date_expr(""5 Jan"", date(2026, 12, 20))`","1. Run all inputs with the patched clock.
+2. Run them again a second time in reverse order.",both runs give exactly the TC-DAT-001 values and 2027-01-05; no call to the clock happens.,tests/unit/test_dates.py::test_no_clock_dependence,Ready
